@@ -1,6 +1,6 @@
 # AI Calling Agent with RAG
 
-A voice support agent for real estate. The current backend covers property search, live rental availability, viewing appointments, and document-grounded answers about business policies and FAQs. See [BUILD_STATE.md](BUILD_STATE.md) for verification results and the current approval gate.
+A voice support agent for real estate. The current backend includes a text agent that answers policy questions with citations, checks live rent and availability, books confirmed viewings, and queues requests for human support. See [BUILD_STATE.md](BUILD_STATE.md) for verification results and the current approval gate.
 
 ## Architecture
 
@@ -22,7 +22,7 @@ flowchart LR
     Agent <--> DB
 ```
 
-FastAPI runs the business services and knowledge engine in one backend process. Live inventory and appointment results come from PostgreSQL. The knowledge engine provides cited evidence for policies and FAQs. The planned agent will route requests to the appropriate source and require customer confirmation before it creates an appointment.
+FastAPI runs the business services, knowledge engine, and text agent in one backend process. Live inventory and appointment results come from PostgreSQL. The knowledge engine provides cited evidence for policies and FAQs. The agent routes each request to the appropriate source and checks customer confirmation before it creates an appointment.
 
 The planned voice flow is browser audio, streaming transcription, turn detection, agent execution, and synthesized playback. Speech providers will sit behind interfaces, and the voice pipeline will support interruption and a local mock provider.
 
@@ -37,6 +37,7 @@ backend/
     properties/      Search, details, and current availability
     appointments/    Viewing creation and lookup
     knowledge/       Document ingestion, embeddings, retrieval, and answers
+    agent/           Text routing, tools, confirmation, and conversation history
   knowledge_samples/ Fictional policies, amenities, pricing rules, and FAQs
   migrations/        Alembic environment and versioned schema
   tests/             API and PostgreSQL integration tests
@@ -44,7 +45,7 @@ backend/
 compose.yaml         Local PostgreSQL for Docker Desktop
 ```
 
-Later modules add `backend/app/agent/` and `backend/app/voice/`. The React and TypeScript app will live under `frontend/` and use Vite for local development and builds.
+Later modules add `backend/app/voice/`. The React and TypeScript app will live under `frontend/` and use Vite for local development and builds.
 
 ## Database design
 
@@ -54,9 +55,11 @@ Later modules add `backend/app/agent/` and `backend/app/voice/`. The React and T
 | `property_units` | Property foreign key and unique unit number within a property. Rent uses a fixed-precision decimal and a currency code. |
 | `availability` | At most one current row per unit. `available_from` is required for `available` and absent for the other states. A missing row means availability is unknown. |
 | `customers` | Unique normalized email. Booking gets or creates this row inside the appointment transaction. |
-| `appointments` | Unit and customer foreign keys. Two GiST exclusion constraints protect each confirmed time range, one per unit and one per customer. |
-| `conversations` | Optional customer reference, channel, timestamps, and summary. |
-| `messages` | Conversation reference, role, content, and timestamp. Deleting the conversation deletes its messages. |
+| `appointments` | Unit and customer foreign keys, plus an optional conversation reference for agent bookings. Two GiST exclusion constraints protect each confirmed time range, one per unit and one per customer. |
+| `conversations` | Optional customer reference, channel, timestamps, summary, and active agent state. |
+| `messages` | Conversation reference, optional turn reference, role, content, and timestamp. Deleting the conversation deletes its messages. |
+| `agent_turns` | Sequence number and unique request ID per conversation, payload hash, routing result, tool details, and the exact response saved for retries. |
+| `support_escalations` | One durable handoff ticket per conversation. |
 | `knowledge_documents` | File name, media type, and unique SHA-256 content hash. |
 | `knowledge_chunks` | Document foreign key, per-document ordinal, nullable PDF page, normalized text, and a 384-dimensional pgvector embedding. |
 
@@ -92,6 +95,8 @@ py -3.13 -m venv .venv
 
 If you already set up Module 1, reuse your `.env` and database volume. Rerun `docker compose up -d --wait db` to use the pgvector image, install the updated dependencies, apply the migration, and run the knowledge seed. Run `createdb` once per volume. Both seeds can be rerun. The first knowledge seed or query downloads the public BGE embedding model. The local answer path and tests can then run from the model cache without a paid API.
 
+If you already set up Module 2, install the updated dependencies and run `alembic upgrade head` to add the conversation schema. Existing catalog and knowledge data can be reused.
+
 For a native PostgreSQL install, make pgvector available on the server and use separate application and test databases. The migration role needs permission to install `btree_gist` and `vector` in `public` unless those extensions are already installed there. The integration tests create and clean up their own schema inside the database ending in `_test`. [PostgreSQL `btree_gist`](https://www.postgresql.org/docs/18/btree-gist.html) · [pgvector installation](https://github.com/pgvector/pgvector#installation)
 
 | Environment variable | Purpose |
@@ -105,7 +110,9 @@ For a native PostgreSQL install, make pgvector available on the server and use s
 | `RAG_MIN_SIMILARITY` | Minimum cosine similarity for answer evidence. Defaults to `0.64`. |
 | `RAG_MODEL_CACHE` | Local embedding model directory. Defaults to `.model-cache`. |
 | `RAG_ANSWER_PROVIDER` | `local` selects the highest-ranked eligible excerpt. `gemini` asks Gemini to select up to three eligible excerpts. |
-| `GEMINI_API_KEY`, `GEMINI_MODEL` | API key required for Gemini mode and optional model override. The default is `gemini-3.1-flash-lite`. |
+| `AGENT_ROUTER` | `local` uses deterministic English routing. Set it to `gemini` to enable the Gemini intent classifier with local recovery. |
+| `AGENT_KNOWLEDGE_TIMEOUT_SECONDS` | Maximum time the text turn waits for its knowledge tool. Defaults to `15` seconds. |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | API key required when either provider is configured for Gemini, and optional model override. Defaults to `gemini-3.1-flash-lite`. |
 
 ## API
 
@@ -121,6 +128,12 @@ Open Swagger at `http://127.0.0.1:8000/docs` or fetch the schema from `/openapi.
 | `POST /api/v1/knowledge/documents` | Upload `file` as multipart PDF, UTF-8 TXT, or UTF-8 Markdown (`.md`). A new document returns `201`. The same bytes return `200` with the existing document ID and `duplicate: true`. |
 | `POST /api/v1/knowledge/retrieve` | Send `question` and optionally `top_k` (default `5`, maximum `20`). Returns chunks ranked by exact cosine similarity with filename, PDF page, and chunk ID. |
 | `POST /api/v1/knowledge/answer` | Send `question`. Returns an extractive answer and citations, or `insufficient_evidence` with an empty citation list. |
+| `POST /api/v1/conversations` | Open a text conversation and get its UUID. |
+| `POST /api/v1/conversations/{conversation_id}/turns` | Send `request_id` as a client-generated UUID and a `message`. Returns the selected intent, reply, and structured tool result when available. |
+| `GET /api/v1/conversations/{conversation_id}` | Read the current summary, active confirmation proposal, and support ticket if present. |
+| `GET /api/v1/conversations/{conversation_id}/messages` | Read the ordered transcript with `limit` and `offset`. |
+| `GET /api/v1/conversations/{conversation_id}/actions` | Read ordered turn intents, tool outcomes, timings, and routing fallback flags with `limit` and `offset`. |
+| `POST /api/v1/conversations/{conversation_id}/end` | Close the conversation and return its summary. Pending viewing details are cleared. |
 | `GET /health/live` | Verify the HTTP process can respond. |
 | `GET /health/ready` | Verify PostgreSQL and the business and knowledge schemas are reachable. |
 
@@ -141,9 +154,47 @@ Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/knowledge/answer' -Method Post -
 
 The evaluation uses eight answerable and six unsupported questions against the four fictional sample documents. See the [evaluation dataset](backend/tests/data/knowledge_eval.json) and [observed results](BUILD_STATE.md#module-2--rag-knowledge-engine).
 
+## Text agent
+
+```mermaid
+flowchart LR
+    Input[Load and lock conversation] --> Route[Classify intent]
+    Route --> Validate[Resolve references and check authorization]
+    Validate -->|Tool authorized| Tool[Run one validated tool]
+    Validate -->|Clarification or pending proposal| Reply[Build response]
+    Tool --> Reply
+    Reply --> Commit[Commit transcript, tool result, and conversation state]
+```
+
+Each turn starts a bounded LangGraph run from saved PostgreSQL state. The graph has no loop and caps execution at six steps as a guard. It can retrieve knowledge, search listings, check live availability, fetch live pricing, book a viewing, look up a viewing from the same conversation, or queue a human handoff. The tools reuse the existing services. The model classifies intent only. Confirmation, tool arguments, and customer-visible business facts are checked by server code.
+
+Send a new `request_id` for each new message and reuse that ID and payload for retries. A replay returns the original receipt. Reusing the ID for different input returns HTTP `409`. A booking draft can be supplied over several turns, with an ISO 8601 start time including an offset and a name and email. If the customer supplies no end time, the draft proposes 30 minutes. To confirm, send a new turn with `message` set to `confirm` and `confirmation_id` set to the current proposal UUID. A proposal expires after 10 minutes, and a revised proposal gets a new UUID. The booking and the turn receipt commit together.
+
+The local text router recognizes common English phrasing, catalog names, unit numbers, and optional structured fields such as `property_id`, `unit_id`, `appointment_id`, and `booking`. For precise booking input, `booking` accepts `unit_id`, `starts_at`, `ends_at`, `name`, and `email`. A human handoff is a durable queued ticket linked to the transcript. Notifications and a support operator interface belong to a later integration.
+
+```powershell
+$agentApi = 'http://127.0.0.1:8000/api/v1/conversations'
+$agentConversation = Invoke-RestMethod $agentApi -Method Post
+$agentTurnUrl = "$agentApi/$($agentConversation.id)/turns"
+
+$agentStart = [DateTimeOffset]::UtcNow.AddDays(2).ToString('yyyy-MM-ddTHH:mm:sszzz')
+$agentDraft = @{
+    request_id = [guid]::NewGuid()
+    message = "Book a viewing for unit A-302 on $agentStart; name: Demo Viewer; email: viewer@example.com"
+} | ConvertTo-Json -Compress
+$agentProposal = Invoke-RestMethod $agentTurnUrl -Method Post -ContentType 'application/json' -Body $agentDraft
+
+$agentConsent = @{
+    request_id = [guid]::NewGuid()
+    message = 'confirm'
+    confirmation_id = $agentProposal.pending_confirmation.id
+} | ConvertTo-Json -Compress
+Invoke-RestMethod $agentTurnUrl -Method Post -ContentType 'application/json' -Body $agentConsent
+```
+
 ## Dependency rationale
 
-The direct dependency pins are in `backend/requirements.txt` and `backend/requirements-dev.txt`. They were checked against maintainer documentation and installed together on Python 3.13. Module 2 uses PostgreSQL 18 with the pgvector extension.
+The direct dependency pins are in `backend/requirements.txt` and `backend/requirements-dev.txt`. They were checked against maintainer documentation and installed together on Python 3.13 using PostgreSQL 18 with the pgvector extension.
 
 | Dependency | Role |
 | --- | --- |
@@ -157,8 +208,9 @@ The direct dependency pins are in `backend/requirements.txt` and `backend/requir
 | FastEmbed and BGE | Run a 384-dimensional English embedding model locally with ONNX. [FastEmbed](https://github.com/qdrant/fastembed) · [BGE model card](https://huggingface.co/BAAI/bge-small-en-v1.5) |
 | pgvector extension and Python adapter | Store embeddings in PostgreSQL and query cosine distances through SQLAlchemy. [pgvector](https://github.com/pgvector/pgvector) · [pgvector Python](https://github.com/pgvector/pgvector-python) |
 | Google Gen AI SDK | Call the optional Gemini selector with a typed JSON response schema. [Gemini structured outputs](https://ai.google.dev/gemini-api/docs/structured-output) |
+| LangGraph | Run the bounded typed state graph with conditional routing. PostgreSQL owns the persisted conversation and booking state. [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) |
 
-LangGraph will manage bounded agent execution and state. Deepgram and ElevenLabs are the candidate speech adapters. Their package versions will be selected when the corresponding module is implemented and verified.
+Deepgram and ElevenLabs are the candidate speech adapters. Their package versions will be selected when the corresponding module is implemented and verified.
 
 ## Implementation gates
 

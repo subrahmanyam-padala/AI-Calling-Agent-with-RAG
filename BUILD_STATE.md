@@ -1,8 +1,36 @@
 # Build state
 
+## Module 3 · Stateful text agent and tool calling
+
+Completed on December 7, 2026. Module 4 is awaiting `CONTINUE`.
+
+- A bounded LangGraph workflow classifies each text turn, validates tool arguments, and runs up to one tool. The local router works without a provider key. Optional Gemini routing uses structured output and falls back to local routing when the provider fails or conflicts with explicit live-data intent.
+- Seven tools cover knowledge search, property search, live availability, live pricing, viewing creation, appointment lookup, and human escalation. Business replies use stored results. The knowledge tool preserves source citations from Module 2.
+- PostgreSQL stores conversation state, drafts, transcripts, outcomes, and idempotent turn receipts. A viewing requires an explicit confirmation and the current proposal UUID. A proposal expires after ten minutes. Booking and receipt writes commit together. Appointment lookup is scoped to the conversation that created the booking.
+- The text API can start and end conversations, accept turns, retrieve ordered messages and tool outcomes, and return summaries and queued support tickets. Tool activity includes elapsed time and error codes when applicable.
+
+### Verification commands
+
+| Command or check | Observed result |
+| --- | --- |
+| `docker compose --env-file .env.module2-verification -p calling-agent-module2-verify up -d --wait db` | Reused the isolated PostgreSQL 18.7 and pgvector 0.8.7 verification database. |
+| `python -m pip install -r backend/requirements-dev.txt` and `python -m pip check` | Installed LangGraph 1.2.25 alongside the existing dependencies. Pip found no broken requirements. |
+| `python -m alembic current`, `python -m alembic upgrade head`, and `python -m alembic check` | Upgraded the seeded Module 2 database from `0002_knowledge_chunks` to `0003_conversation_agent`. Alembic reported no pending model changes. |
+| `python -m pytest -p no:cacheprovider -q` | **77 passed in 69.20 seconds**. The 27 new cases cover routing, grounded tool selection, persistent memory, confirmation, expiration, concurrent retries, atomic rollback, conflicts, transcript ordering, escalation, and failure recovery. |
+| `python -m uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 58135 --no-access-log` | Live HTTP smoke test verified readiness, INR 36,500.00 rent for A-302, a cited `pricing-rules.md` answer, a confirmed viewing, an identical receipt on retry, four recorded turns, and the closing summary. |
+
+### Known limitations and next module
+
+- The local router handles common English requests. Viewing times use ISO 8601 with a UTC offset or typed fields. The API currently runs locally with fictional data. Authentication and data retention are scheduled for Module 5.
+- The Gemini routing path was exercised with substitute provider responses, including a provider failure and contradictory intent. Live Gemini routing remains pending.
+- Escalation creates a durable support ticket linked to the conversation. Operator notifications and the support console are future integrations.
+- Module 4 adds browser audio, WebSocket streaming, replaceable speech providers, interruption, transcripts, consent for storage, and latency measurement.
+
+The recommended Module 3 commit message is `feat: add stateful real estate text agent`.
+
 ## Module 2 · RAG Knowledge Engine
 
-Completed on December 7, 2026. Module 3 is awaiting `CONTINUE`.
+Completed on December 7, 2026.
 
 - Multipart ingestion supports PDF, UTF-8 TXT, and Markdown. LangChain chunking preserves PDF page boundaries and stores each chunk's identity, source, text, and local BGE embedding in pgvector.
 - SHA-256 content hashes and a transaction keep uploads idempotent, including concurrent duplicates. Existing metadata without chunks can be indexed on re-upload.
@@ -40,7 +68,6 @@ The three initial false answers concerned a swimming pool, a gym membership fee,
 - Gemini's request and structured response were tested with a mocked HTTP transport. The live Gemini account path was not exercised. The measured evaluation used local generation with real embeddings.
 - Scanned PDFs without a text layer require OCR before upload. The English embedding model and conservative evidence check may abstain on heavily paraphrased questions. Source excerpts verify provenance and can reflect mistakes in the uploaded document.
 - The knowledge API is intended for local demo use. Access controls and document management are scheduled for Module 5.
-- Module 3 adds the LangGraph text agent, live tools, confirmation, idempotent execution, persistent conversation history, summaries, and escalation.
 
 The recommended Module 2 commit message is `feat: add grounded real estate knowledge engine`.
 

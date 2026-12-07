@@ -12,13 +12,16 @@ from backend.app.db.models import Appointment, Availability, Customer, PropertyU
 from backend.app.properties.service import is_available_at
 
 
-def schedule_appointment(session: Session, request: AppointmentCreate) -> AppointmentDetails:
+def schedule_appointment(
+    session: Session, request: AppointmentCreate, *, conversation_id: UUID | None = None
+) -> AppointmentDetails:
     # Simultaneous GiST inserts can deadlock. PostgreSQL aborts one transaction, which can retry safely.
     retry = True
     while True:
         try:
-            with session.begin():
-                return _create_appointment(session, request)
+            transaction = session.begin_nested() if session.in_transaction() else session.begin()
+            with transaction:
+                return _create_appointment(session, request, conversation_id)
         except IntegrityError as exc:
             if isinstance(exc.orig, ExclusionViolation):
                 constraint = exc.orig.diag.constraint_name
@@ -33,7 +36,9 @@ def schedule_appointment(session: Session, request: AppointmentCreate) -> Appoin
             retry = False
 
 
-def _create_appointment(session: Session, request: AppointmentCreate) -> AppointmentDetails:
+def _create_appointment(
+    session: Session, request: AppointmentCreate, conversation_id: UUID | None
+) -> AppointmentDetails:
     unit = session.scalar(
         select(PropertyUnit).where(PropertyUnit.id == request.unit_id).with_for_update(read=True)
     )
@@ -58,15 +63,21 @@ def _create_appointment(session: Session, request: AppointmentCreate) -> Appoint
         customer_id = session.execute(select(Customer.id).where(Customer.email == email)).scalar_one()
 
     appointment = Appointment(
-        unit_id=unit.id, customer_id=customer_id, starts_at=request.starts_at, ends_at=request.ends_at
+        unit_id=unit.id, customer_id=customer_id, conversation_id=conversation_id,
+        starts_at=request.starts_at, ends_at=request.ends_at,
     )
     session.add(appointment)
     session.flush()
     return AppointmentDetails.model_validate(appointment)
 
 
-def get_appointment(session: Session, appointment_id: UUID) -> AppointmentDetails:
-    appointment = session.get(Appointment, appointment_id)
+def get_appointment(
+    session: Session, appointment_id: UUID, *, conversation_id: UUID | None = None
+) -> AppointmentDetails:
+    stmt = select(Appointment).where(Appointment.id == appointment_id)
+    if conversation_id is not None:
+        stmt = stmt.where(Appointment.conversation_id == conversation_id)
+    appointment = session.scalar(stmt)
     if appointment is None:
         raise ApiError(404, "appointment_not_found", "Appointment not found.")
     return AppointmentDetails.model_validate(appointment)

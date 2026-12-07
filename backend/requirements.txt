@@ -9,6 +9,7 @@ email-validator==2.3.0
 fastembed==0.9.1
 google-genai==3.7.0
 langchain-text-splitters==1.2.0
+langgraph==1.2.25
 pgvector==0.5.1
 pypdf==7.0.0
 python-multipart==0.0.34

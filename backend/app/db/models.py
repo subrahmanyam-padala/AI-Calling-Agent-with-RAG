@@ -118,6 +118,9 @@ class Appointment(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     unit_id: Mapped[UUID] = mapped_column(sa.ForeignKey("property_units.id"), index=True)
     customer_id: Mapped[UUID] = mapped_column(sa.ForeignKey("customers.id"), index=True)
+    conversation_id: Mapped[UUID | None] = mapped_column(
+        sa.ForeignKey("conversations.id", name="fk_appointments_conversation", ondelete="SET NULL"), index=True
+    )
     starts_at: Mapped[datetime]
     ends_at: Mapped[datetime]
     status: Mapped[str] = mapped_column(sa.String(16), server_default=AppointmentStatus.CONFIRMED)
@@ -139,6 +142,7 @@ class Conversation(Base):
     started_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
     ended_at: Mapped[datetime | None]
     summary: Mapped[str | None] = mapped_column(sa.Text)
+    agent_state: Mapped[dict] = mapped_column(JSONB, server_default=sa.text("'{}'::jsonb"))
 
 
 class Message(Base):
@@ -150,6 +154,9 @@ class Message(Base):
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
     conversation_id: Mapped[UUID] = mapped_column(
         sa.ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    turn_id: Mapped[UUID | None] = mapped_column(
+        sa.ForeignKey("agent_turns.id", name="fk_messages_agent_turn", ondelete="CASCADE"), index=True
     )
     role: Mapped[str] = mapped_column(sa.String(16))
     content: Mapped[str] = mapped_column(sa.Text)
@@ -183,3 +190,34 @@ class KnowledgeChunk(Base):
     page: Mapped[int | None]
     content: Mapped[str] = mapped_column(sa.Text)
     embedding: Mapped[list[float]] = mapped_column(Vector(384))
+
+
+class AgentTurn(Base):
+    __tablename__ = "agent_turns"
+    __table_args__ = (
+        sa.UniqueConstraint("conversation_id", "request_id", name="uq_agent_turns_request"),
+        sa.UniqueConstraint("conversation_id", "number", name="uq_agent_turns_order"),
+        sa.CheckConstraint("number > 0", name="ck_agent_turns_number"),
+        sa.CheckConstraint("request_hash ~ '^[0-9a-f]{64}$'", name="ck_agent_turns_hash"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    conversation_id: Mapped[UUID] = mapped_column(sa.ForeignKey("conversations.id", ondelete="CASCADE"))
+    request_id: Mapped[UUID]
+    request_hash: Mapped[str] = mapped_column(sa.String(64))
+    number: Mapped[int]
+    route: Mapped[str] = mapped_column(sa.String(32))
+    response: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
+
+
+class SupportEscalation(Base):
+    __tablename__ = "support_escalations"
+    __table_args__ = (sa.CheckConstraint("status IN ('queued', 'resolved')", name="ck_support_escalations_status"),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    conversation_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("conversations.id", ondelete="CASCADE"), unique=True
+    )
+    status: Mapped[str] = mapped_column(sa.String(16), server_default="queued")
+    created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())

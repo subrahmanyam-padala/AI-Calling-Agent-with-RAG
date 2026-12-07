@@ -11,6 +11,9 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import sessionmaker
 from starlette.exceptions import HTTPException
 
+from backend.app.agent.router import router as agent_router
+from backend.app.agent.service import ConversationAgent
+from backend.app.agent.tools import AgentTools
 from backend.app.appointments.router import router as appointment_router
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.errors import (
@@ -22,7 +25,8 @@ from backend.app.core.errors import (
     handle_validation_error,
 )
 from backend.app.core.logging import configure_logging, log_request
-from backend.app.db.models import KnowledgeChunk, Property
+from backend.app.core.llm import GeminiLlm
+from backend.app.db.models import AgentTurn, KnowledgeChunk, Property
 from backend.app.db.session import DatabaseSession, make_engine
 from backend.app.knowledge.router import router as knowledge_router
 from backend.app.knowledge.service import make_knowledge_service
@@ -42,12 +46,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         engine = make_engine(settings.database_url.get_secret_value())
         app.state.sessions = sessionmaker(engine, expire_on_commit=False)
         app.state.knowledge = make_knowledge_service(settings)
+        tools = AgentTools(app.state.knowledge, engine, settings.agent_knowledge_timeout_seconds)
         try:
+            llm = None
+            if settings.agent_router == "gemini" and settings.gemini_api_key:
+                llm = GeminiLlm(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
+            app.state.agent = ConversationAgent(tools, llm)
             yield
         finally:
+            tools.close()
             engine.dispose()
 
-    app = FastAPI(title="AI Calling Agent Business API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="AI Calling Agent Business API", version="0.3.0", lifespan=lifespan)
     app.middleware("http")(log_request)
     app.add_exception_handler(ApiError, handle_api_error)
     app.add_exception_handler(RequestValidationError, handle_validation_error)
@@ -63,6 +73,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             db.execute(select(Property.id).limit(1))
             db.execute(select(KnowledgeChunk.id).limit(1))
+            db.execute(select(AgentTurn.id).limit(1))
         except ProgrammingError as exc:
             if isinstance(exc.orig, UndefinedTable):
                 raise ApiError(503, "database_not_migrated", "Apply the database migrations.") from exc
@@ -76,5 +87,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api.include_router(property_router)
     api.include_router(appointment_router)
     api.include_router(knowledge_router)
+    api.include_router(agent_router)
     app.include_router(api)
     return app

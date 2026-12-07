@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     rag_min_similarity: float = Field(default=0.64, gt=0, le=1)
     rag_model_cache: Path = Path(".model-cache")
     rag_answer_provider: Literal["local", "gemini"] = "local"
+    agent_router: Literal["local", "gemini"] = "local"
+    agent_knowledge_timeout_seconds: float = Field(default=15, gt=0, le=60)
     gemini_api_key: SecretStr | None = None
     gemini_model: str = Field(default="gemini-3.1-flash-lite", min_length=1)
 
@@ -27,8 +29,8 @@ class Settings(BaseSettings):
     def validate_rag_settings(self) -> "Settings":
         if self.rag_chunk_overlap >= self.rag_chunk_size:
             raise ValueError("RAG_CHUNK_OVERLAP must be smaller than RAG_CHUNK_SIZE")
-        if self.rag_answer_provider == "gemini" and not self.gemini_api_key:
-            raise ValueError("GEMINI_API_KEY is required for the Gemini answer provider")
+        if "gemini" in (self.rag_answer_provider, self.agent_router) and not self.gemini_api_key:
+            raise ValueError("GEMINI_API_KEY is required when a Gemini provider is enabled")
         return self
 
     @field_validator("database_url")
