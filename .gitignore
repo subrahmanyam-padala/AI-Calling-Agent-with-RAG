@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.venv/
+.local-postgres/
+.local-*.log
+__pycache__/
+.pytest_cache/
+*.py[cod]
+node_modules/
+dist/

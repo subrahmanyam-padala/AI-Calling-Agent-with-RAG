@@ -1,0 +1,75 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Literal
+
+from fastapi import APIRouter, FastAPI
+from fastapi.exceptions import RequestValidationError
+from psycopg.errors import UndefinedTable
+from pydantic import BaseModel
+from sqlalchemy import select
+from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.orm import sessionmaker
+from starlette.exceptions import HTTPException
+
+from backend.app.appointments.router import router as appointment_router
+from backend.app.core.config import Settings, get_settings
+from backend.app.core.errors import (
+    ApiError,
+    ErrorResponse,
+    handle_api_error,
+    handle_database_error,
+    handle_http_error,
+    handle_validation_error,
+)
+from backend.app.core.logging import configure_logging, log_request
+from backend.app.db.models import Property
+from backend.app.db.session import DatabaseSession, make_engine
+from backend.app.properties.router import router as property_router
+
+
+class HealthStatus(BaseModel):
+    status: Literal["ok", "ready"]
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+    configure_logging(settings.log_level)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        engine = make_engine(settings.database_url.get_secret_value())
+        app.state.sessions = sessionmaker(engine, expire_on_commit=False)
+        try:
+            yield
+        finally:
+            engine.dispose()
+
+    app = FastAPI(title="AI Calling Agent Business API", version="0.1.0", lifespan=lifespan)
+    app.middleware("http")(log_request)
+    app.add_exception_handler(ApiError, handle_api_error)
+    app.add_exception_handler(RequestValidationError, handle_validation_error)
+    app.add_exception_handler(OperationalError, handle_database_error)
+    app.add_exception_handler(HTTPException, handle_http_error)
+
+    @app.get("/health/live", tags=["health"])
+    def liveness() -> HealthStatus:
+        return HealthStatus(status="ok")
+
+    @app.get("/health/ready", tags=["health"], responses={503: {"model": ErrorResponse}})
+    def readiness(db: DatabaseSession) -> HealthStatus:
+        try:
+            db.execute(select(Property.id).limit(1))
+        except ProgrammingError as exc:
+            if isinstance(exc.orig, UndefinedTable):
+                raise ApiError(503, "database_not_migrated", "Apply the database migrations.") from exc
+            raise
+        return HealthStatus(status="ready")
+
+    api = APIRouter(prefix="/api/v1", responses={
+        422: {"model": ErrorResponse},
+        503: {"model": ErrorResponse},
+    })
+    api.include_router(property_router)
+    api.include_router(appointment_router)
+    app.include_router(api)
+    return app

@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from enum import StrEnum
+from uuid import UUID, uuid4
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import ExcludeConstraint, JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class AvailabilityStatus(StrEnum):
+    AVAILABLE = "available"
+    RESERVED = "reserved"
+    OCCUPIED = "occupied"
+    MAINTENANCE = "maintenance"
+
+
+class AppointmentStatus(StrEnum):
+    CONFIRMED = "confirmed"
+    CANCELLED = "cancelled"
+
+
+class Base(DeclarativeBase):
+    type_annotation_map = {datetime: sa.DateTime(timezone=True)}
+
+
+class Property(Base):
+    __tablename__ = "properties"
+    __table_args__ = (sa.Index("ix_properties_city_lookup", sa.func.lower(sa.column("city"))),)
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    slug: Mapped[str] = mapped_column(sa.String(80), unique=True)
+    name: Mapped[str] = mapped_column(sa.String(160))
+    city: Mapped[str] = mapped_column(sa.String(100))
+    neighborhood: Mapped[str] = mapped_column(sa.String(100))
+    description: Mapped[str] = mapped_column(sa.Text)
+    amenities: Mapped[list[str]] = mapped_column(JSONB, default=list, server_default="[]")
+
+    units: Mapped[list[PropertyUnit]] = relationship(order_by="PropertyUnit.unit_number")
+
+
+class PropertyUnit(Base):
+    __tablename__ = "property_units"
+    __table_args__ = (
+        sa.UniqueConstraint("property_id", "unit_number", name="uq_property_units_number"),
+        sa.CheckConstraint("bedrooms >= 0 AND area_sqft > 0", name="ck_property_units_size"),
+        sa.CheckConstraint("monthly_rent > 0", name="ck_property_units_rent"),
+        sa.CheckConstraint("currency ~ '^[A-Z]{3}$'", name="ck_property_units_currency"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    property_id: Mapped[UUID] = mapped_column(sa.ForeignKey("properties.id", ondelete="CASCADE"))
+    unit_number: Mapped[str] = mapped_column(sa.String(30))
+    bedrooms: Mapped[int] = mapped_column(sa.SmallInteger)
+    area_sqft: Mapped[int]
+    monthly_rent: Mapped[Decimal] = mapped_column(sa.Numeric(12, 2))
+    currency: Mapped[str] = mapped_column(sa.String(3))
+
+    availability: Mapped[Availability | None] = relationship()
+
+
+class Availability(Base):
+    __tablename__ = "availability"
+    __table_args__ = (
+        sa.CheckConstraint(
+            "status IN ('available', 'reserved', 'occupied', 'maintenance')",
+            name="ck_availability_status",
+        ),
+        sa.CheckConstraint(
+            "(status = 'available') = (available_from IS NOT NULL)",
+            name="ck_availability_date",
+        ),
+    )
+
+    unit_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("property_units.id", ondelete="CASCADE"), primary_key=True
+    )
+    status: Mapped[str] = mapped_column(sa.String(16))
+    available_from: Mapped[datetime | None]
+    updated_at: Mapped[datetime] = mapped_column(server_default=sa.func.now(), onupdate=sa.func.now())
+
+
+class Customer(Base):
+    __tablename__ = "customers"
+    __table_args__ = (
+        sa.UniqueConstraint("email", name="uq_customers_email"),
+        sa.CheckConstraint("email = lower(email)", name="ck_customers_normalized_email"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(sa.String(120))
+    email: Mapped[str] = mapped_column(sa.String(254))
+    created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
+
+
+class Appointment(Base):
+    __tablename__ = "appointments"
+    __table_args__ = (
+        sa.CheckConstraint("ends_at > starts_at", name="ck_appointments_time_order"),
+        sa.CheckConstraint("status IN ('confirmed', 'cancelled')", name="ck_appointments_status"),
+        ExcludeConstraint(
+            ("unit_id", "="),
+            (sa.func.tstzrange(sa.column("starts_at"), sa.column("ends_at")), "&&"),
+            where=sa.text("status = 'confirmed'"),
+            name="ex_appointments_unit_overlap",
+        ),
+        ExcludeConstraint(
+            ("customer_id", "="),
+            (sa.func.tstzrange(sa.column("starts_at"), sa.column("ends_at")), "&&"),
+            where=sa.text("status = 'confirmed'"),
+            name="ex_appointments_customer_overlap",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    unit_id: Mapped[UUID] = mapped_column(sa.ForeignKey("property_units.id"), index=True)
+    customer_id: Mapped[UUID] = mapped_column(sa.ForeignKey("customers.id"), index=True)
+    starts_at: Mapped[datetime]
+    ends_at: Mapped[datetime]
+    status: Mapped[str] = mapped_column(sa.String(16), server_default=AppointmentStatus.CONFIRMED)
+    created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+    __table_args__ = (
+        sa.CheckConstraint("channel IN ('text', 'browser_voice', 'phone')", name="ck_conversations_channel"),
+        sa.CheckConstraint("ended_at >= started_at", name="ck_conversations_time_order"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    customer_id: Mapped[UUID | None] = mapped_column(
+        sa.ForeignKey("customers.id", ondelete="SET NULL"), index=True
+    )
+    channel: Mapped[str] = mapped_column(sa.String(16), server_default="text")
+    started_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
+    ended_at: Mapped[datetime | None]
+    summary: Mapped[str | None] = mapped_column(sa.Text)
+
+
+class Message(Base):
+    __tablename__ = "messages"
+    __table_args__ = (
+        sa.CheckConstraint("role IN ('user', 'assistant', 'tool')", name="ck_messages_role"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    conversation_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("conversations.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str] = mapped_column(sa.String(16))
+    content: Mapped[str] = mapped_column(sa.Text)
+    created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
+
+
+class KnowledgeDocument(Base):
+    __tablename__ = "knowledge_documents"
+    __table_args__ = (
+        sa.CheckConstraint("content_sha256 ~ '^[0-9a-f]{64}$'", name="ck_knowledge_documents_sha256"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    filename: Mapped[str] = mapped_column(sa.String(255))
+    content_type: Mapped[str] = mapped_column(sa.String(100))
+    content_sha256: Mapped[str] = mapped_column(sa.String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
