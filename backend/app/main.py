@@ -22,8 +22,10 @@ from backend.app.core.errors import (
     handle_validation_error,
 )
 from backend.app.core.logging import configure_logging, log_request
-from backend.app.db.models import Property
+from backend.app.db.models import KnowledgeChunk, Property
 from backend.app.db.session import DatabaseSession, make_engine
+from backend.app.knowledge.router import router as knowledge_router
+from backend.app.knowledge.service import make_knowledge_service
 from backend.app.properties.router import router as property_router
 
 
@@ -39,12 +41,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = make_engine(settings.database_url.get_secret_value())
         app.state.sessions = sessionmaker(engine, expire_on_commit=False)
+        app.state.knowledge = make_knowledge_service(settings)
         try:
             yield
         finally:
             engine.dispose()
 
-    app = FastAPI(title="AI Calling Agent Business API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="AI Calling Agent Business API", version="0.2.0", lifespan=lifespan)
     app.middleware("http")(log_request)
     app.add_exception_handler(ApiError, handle_api_error)
     app.add_exception_handler(RequestValidationError, handle_validation_error)
@@ -59,6 +62,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def readiness(db: DatabaseSession) -> HealthStatus:
         try:
             db.execute(select(Property.id).limit(1))
+            db.execute(select(KnowledgeChunk.id).limit(1))
         except ProgrammingError as exc:
             if isinstance(exc.orig, UndefinedTable):
                 raise ApiError(503, "database_not_migrated", "Apply the database migrations.") from exc
@@ -71,5 +75,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     })
     api.include_router(property_router)
     api.include_router(appointment_router)
+    api.include_router(knowledge_router)
     app.include_router(api)
     return app

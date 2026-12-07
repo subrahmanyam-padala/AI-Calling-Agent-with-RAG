@@ -3,6 +3,7 @@
 !.env.example
 .venv/
 .local-postgres/
+.model-cache/
 .local-*.log
 __pycache__/
 .pytest_cache/

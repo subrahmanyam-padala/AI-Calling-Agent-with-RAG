@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:18
+    image: pgvector/pgvector:0.8.7-pg18-trixie
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-calling_agent}
       POSTGRES_USER: ${POSTGRES_USER:-calling_agent}

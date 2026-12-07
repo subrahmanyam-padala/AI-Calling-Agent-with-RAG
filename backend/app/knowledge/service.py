@@ -1,0 +1,135 @@
+from hashlib import sha256
+from math import isfinite
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from backend.app.core.config import Settings
+from backend.app.core.errors import ApiError
+from backend.app.core.llm import GeminiLlm, LlmError, StructuredLlm
+from backend.app.db.models import KnowledgeChunk, KnowledgeDocument
+from backend.app.knowledge.documents import extract_sections, split_sections, upload_metadata
+from backend.app.knowledge.embeddings import EMBEDDING_DIMENSIONS, BgeEmbeddings, Embeddings
+from backend.app.knowledge.evidence import rank_evidence, select_evidence
+from backend.app.knowledge.schemas import Answer, Citation, IngestResult, SearchHit
+
+_FALLBACK = "I do not have enough information in the business documents to answer that."
+
+
+class KnowledgeService:
+    def __init__(
+        self, settings: Settings, embeddings: Embeddings, llm: StructuredLlm | None = None
+    ) -> None:
+        self._settings = settings
+        self._embeddings = embeddings
+        self._llm = llm
+
+    def ingest(self, session: Session, filename: str, data: bytes) -> IngestResult:
+        filename, content_type = upload_metadata(filename, data)
+        digest = sha256(data).hexdigest()
+        with session.begin():
+            document = session.scalar(select(KnowledgeDocument).where(KnowledgeDocument.content_sha256 == digest))
+            if document is not None:
+                count = _chunk_count(session, document.id)
+                if count:
+                    return _ingest_result(document, count, duplicate=True)
+
+        sections = extract_sections(data, content_type)
+        chunks = split_sections(sections, self._settings.rag_chunk_size, self._settings.rag_chunk_overlap)
+        vectors = self._embeddings.passages([chunk.text for chunk in chunks])
+        if len(vectors) != len(chunks):
+            raise ApiError(503, "invalid_embedding", "The embedding model did not index every chunk.")
+        for vector in vectors:
+            _validate_vector(vector)
+
+        with session.begin():
+            session.execute(
+                insert(KnowledgeDocument)
+                .values(filename=filename, content_type=content_type, content_sha256=digest)
+                .on_conflict_do_nothing(index_elements=[KnowledgeDocument.content_sha256])
+            )
+            document = session.execute(
+                select(KnowledgeDocument).where(KnowledgeDocument.content_sha256 == digest).with_for_update()
+            ).scalar_one()
+            count = _chunk_count(session, document.id)
+            if count:
+                return _ingest_result(document, count, duplicate=True)
+
+            session.add_all([
+                KnowledgeChunk(document_id=document.id, ordinal=ordinal, page=chunk.page,
+                               content=chunk.text, embedding=vector)
+                for ordinal, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True))
+            ])
+            return _ingest_result(document, len(chunks), duplicate=False)
+
+    def retrieve(self, session: Session, question: str, top_k: int) -> list[SearchHit]:
+        vector = self._embeddings.query(question)
+        _validate_vector(vector)
+        return self._search(session, vector, top_k)
+
+    def answer(self, session: Session, question: str) -> Answer:
+        vector = self._embeddings.query(question)
+        _validate_vector(vector)
+        matches = self._search(session, vector, 5)
+        candidates = rank_evidence(question, vector, matches, self._embeddings, self._settings.rag_min_similarity)
+        try:
+            selected = select_evidence(question, candidates, self._llm)
+        except LlmError as exc:
+            raise ApiError(503, "generation_unavailable", "The answer provider could not complete the request.") from exc
+
+        if not selected:
+            return Answer(status="insufficient_evidence", answer=_FALLBACK)
+        citations = [
+            Citation(
+                document_id=item.source.document_id, filename=item.source.filename,
+                chunk_id=item.source.chunk_id, page=item.source.page, excerpt=item.excerpt,
+            )
+            for item in selected
+        ]
+        return Answer(status="answered", answer=" ".join(item.excerpt for item in citations), citations=citations)
+
+    @staticmethod
+    def _search(session: Session, vector: list[float], top_k: int) -> list[SearchHit]:
+        distance = KnowledgeChunk.embedding.cosine_distance(vector)
+        stmt = (
+            select(KnowledgeChunk.id, KnowledgeChunk.content, KnowledgeChunk.page,
+                   KnowledgeDocument.id, KnowledgeDocument.filename, distance)
+            .join(KnowledgeDocument, KnowledgeChunk.document_id == KnowledgeDocument.id)
+            .order_by(distance, KnowledgeDocument.id, KnowledgeChunk.ordinal)
+            .limit(top_k)
+        )
+        with session.begin():
+            return [
+                SearchHit(
+                    chunk_id=chunk_id, content=content, page=page, document_id=document_id, filename=filename,
+                    similarity=max(-1.0, min(1.0, 1.0 - value)),
+                )
+                for chunk_id, content, page, document_id, filename, value in session.execute(stmt)
+            ]
+
+
+def make_knowledge_service(settings: Settings) -> KnowledgeService:
+    llm = None
+    if settings.rag_answer_provider == "gemini" and settings.gemini_api_key:
+        llm = GeminiLlm(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
+    return KnowledgeService(settings, BgeEmbeddings(settings.rag_model_cache), llm)
+
+
+def _validate_vector(vector: list[float]) -> None:
+    if len(vector) != EMBEDDING_DIMENSIONS or not all(isfinite(value) for value in vector) or not any(vector):
+        raise ApiError(503, "invalid_embedding", "The embedding model returned an unusable vector.")
+
+
+def _chunk_count(session: Session, document_id: UUID) -> int:
+    return session.execute(
+        select(func.count()).select_from(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id)
+    ).scalar_one()
+
+
+def _ingest_result(document: KnowledgeDocument, count: int, *, duplicate: bool) -> IngestResult:
+    return IngestResult(
+        document_id=document.id, filename=document.filename, content_type=document.content_type,
+        content_sha256=document.content_sha256, created_at=document.created_at, chunk_count=count, duplicate=duplicate,
+    )

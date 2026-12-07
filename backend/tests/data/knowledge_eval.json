@@ -1,0 +1,74 @@
+[
+  {
+    "id": "pet-policy",
+    "question": "How many pets does Cedar Court allow per apartment?",
+    "source": "resident-policies.md",
+    "terms": ["two cats", "small dogs"]
+  },
+  {
+    "id": "quiet-hours",
+    "question": "What are Cedar Court's quiet hours on weekends?",
+    "source": "resident-policies.md",
+    "terms": ["10 p.m.", "7 a.m.", "weekends"]
+  },
+  {
+    "id": "fitness-studio",
+    "question": "When is the Cedar Court fitness studio open?",
+    "source": "property-amenities.md",
+    "terms": ["6 a.m.", "10 p.m."]
+  },
+  {
+    "id": "coworking-lounge",
+    "question": "What are the Fernway Studios coworking lounge hours?",
+    "source": "property-amenities.md",
+    "terms": ["8 a.m.", "8 p.m."]
+  },
+  {
+    "id": "deposit",
+    "question": "How much is the standard security deposit?",
+    "source": "pricing-rules.md",
+    "terms": ["one month", "base rent"]
+  },
+  {
+    "id": "quote-expiry",
+    "question": "How long does a written rental quote stay valid?",
+    "source": "pricing-rules.md",
+    "terms": ["seven calendar days"]
+  },
+  {
+    "id": "viewing-id",
+    "question": "What photo ID should I bring to a property viewing?",
+    "source": "viewing-faq.txt",
+    "terms": ["government-issued photo id"]
+  },
+  {
+    "id": "viewing-cancellation",
+    "question": "How much notice do I need to cancel a viewing?",
+    "source": "viewing-faq.txt",
+    "terms": ["24 hours"]
+  },
+  {
+    "id": "live-availability",
+    "question": "Is unit B-504 vacant and available for immediate move-in today?"
+  },
+  {
+    "id": "unlisted-amenity",
+    "question": "Does Cedar Court have a heated swimming pool?"
+  },
+  {
+    "id": "outside-domain",
+    "question": "What is the atmospheric pressure on Venus?"
+  },
+  {
+    "id": "unsupported-fee",
+    "question": "What is the monthly membership fee for the Cedar Court fitness studio?"
+  },
+  {
+    "id": "unlisted-payment-method",
+    "question": "Can I pay the security deposit using cryptocurrency?"
+  },
+  {
+    "id": "unsupported-renewal-cap",
+    "question": "Is there a legal cap on rent increases at renewal?"
+  }
+]
