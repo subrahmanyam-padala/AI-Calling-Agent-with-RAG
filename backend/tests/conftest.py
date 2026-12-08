@@ -1,3 +1,4 @@
+from secrets import token_urlsafe
 from uuid import uuid4
 
 import pytest
@@ -62,10 +63,28 @@ def engine(migrated_url):
 
 
 @pytest.fixture
-def client(engine, migrated_url):
+def sign_in():
+    def authenticate(client):
+        password = client.app.state.settings.admin_password.get_secret_value()
+        response = client.post("/api/v1/admin/login", json={"password": password}, headers={"X-Admin-Request": "1"})
+        assert response.status_code == 204, response.text
+        client.headers["X-Admin-Request"] = "1"
+        return client
+
+    return authenticate
+
+
+@pytest.fixture(scope="session")
+def admin_password():
+    return SecretStr(token_urlsafe(32))
+
+
+@pytest.fixture
+def client(engine, migrated_url, sign_in, admin_password):
     with Session(engine) as session, session.begin():
         session.execute(text("TRUNCATE properties, customers CASCADE"))
         seed_catalog(session)
-    settings = Settings(database_url=SecretStr(migrated_url.render_as_string(hide_password=False)))
+    settings = Settings(database_url=SecretStr(migrated_url.render_as_string(hide_password=False)),
+                        admin_password=admin_password, admin_cookie_secure=False)
     with TestClient(create_app(settings)) as client:
-        yield client
+        yield sign_in(client)

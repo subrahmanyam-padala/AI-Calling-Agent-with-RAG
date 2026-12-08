@@ -1,8 +1,38 @@
 # Build state
 
+## Module 5 · Dashboard, evaluation, and deployment
+
+Completed on December 8, 2026.
+
+- The React dashboard manages knowledge files, properties, unit availability, viewing appointments, and support tickets. It shows conversation transcripts, summaries, and tool execution records, along with retrieval outcomes and voice latency percentiles.
+- The admin API uses server-side sessions with expiring cookies, a mutation header, and login and request limits. The public voice console requires consent and can be disabled by configuration. Administrators can delete conversation records individually or run the 30-day retention purge. Bookings remain available after the related transcript is deleted.
+- Docker Compose builds and serves the API and dashboard behind Nginx, applies database migrations before startup, and offers a secret-file overlay for HTTPS deployment. GitHub Actions is configured to test the backend, migration schema, frontend build, and browser flows.
+- [README.md](README.md) contains the architecture, database design, API and deployment instructions, screenshots, and evaluation results. The [27-second recorded demo](docs/media/demo.webm) shows real offline speech recognition, a cited deposit answer, and a live rent lookup against the seeded database. The screen recording has captions and no audio track.
+
+### Verification commands
+
+| Command or check | Observed result |
+| --- | --- |
+| `python -m pip check` | No broken requirements. |
+| `python -m alembic upgrade head` and `python -m alembic check` | Applied `0005_dashboard` to the existing verification database. Alembic found no pending model changes. |
+| `python -m pytest -p no:cacheprovider -q` | **92 passed in 68.47 seconds**, covering authentication, data retention, knowledge retrieval, tool routing, bookings, and the voice transport. |
+| `npm.cmd run build` and `docker compose up --build -d --wait` | The frontend production build succeeded. The API and database reported healthy after migration, and Nginx served the dashboard. |
+| `npm.cmd run test:e2e` | **3 passed** against the packaged stack. The scenarios covered administrator operations, a voice turn with reconnect, and microphone denial. |
+| `docker compose -f compose.yaml -f compose.secrets.yaml config --quiet` | Validated the HTTPS secrets overlay configuration. |
+| `node.exe frontend/scripts/record-demo.mjs` | Captured the screenshots and demo. Headless Edge loaded the 1280 × 800 video and reported a duration of 27.04 seconds. |
+
+The labeled evaluation found the correct evidence at rank 1 and in the top 5 for **8/8** supported questions. Grounded answers and citations each passed **8/8** checks, and **6/6** unsupported questions were declined. Tool selection matched **6/6** scenarios, and **3/3** confirmed viewings were created and retrieved. Failure recovery passed the appointment lookup, knowledge tool timeout and invalid output, and speech provider checks. The two offline demo turns took **3,607.83 ms** and **1,718.36 ms** on the server.
+
+### Known limitations
+
+- Verification used a single local Compose instance, seeded data, and synthetic microphone input for browser automation. The live Gemini, Deepgram, and ElevenLabs accounts and an external HTTPS deployment remain to be verified.
+- The retrieval fixture covers a small English corpus. GitHub Actions will run after publication. The README includes the demo and the measured evaluation for the portfolio review.
+
+The recommended Module 5 commit message is `feat: ship admin dashboard and deployment`.
+
 ## Module 4 · Browser voice agent
 
-Completed on December 8, 2026. Module 5 is awaiting `CONTINUE`.
+Completed on December 8, 2026.
 
 - The React and TypeScript console streams microphone audio through an AudioWorklet and WebSocket. It shows live transcripts, citations, call status, viewing confirmation, summaries, and timing. Start, pause, resume, and end controls manage capture and playback.
 - The server detects utterance boundaries and forwards transcripts to the same LangGraph agent used for text. A new voice onset interrupts playback. Explicit confirmation remains bound to the displayed viewing proposal.

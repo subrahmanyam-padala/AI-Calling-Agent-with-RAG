@@ -3,6 +3,7 @@ export type VoiceConfig = {
   stt_provider: string
   tts_provider: string
   provider_profile: string
+  enabled: boolean
   processors: string[]
 }
 

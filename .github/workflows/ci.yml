@@ -1,0 +1,68 @@
+name: Test application
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/cache@v4
+        with:
+          path: .model-cache
+          key: bge-small-en-v1.5-${{ runner.os }}
+      - name: Configure and start the test database
+        run: |
+          db_password=$(openssl rand -hex 24)
+          admin_password=$(openssl rand -hex 24)
+          echo "::add-mask::$db_password"
+          echo "::add-mask::$admin_password"
+          {
+            echo "POSTGRES_PASSWORD=$db_password"
+            echo "DATABASE_URL=postgresql+psycopg://calling_agent:$db_password@127.0.0.1:55432/calling_agent"
+            echo "TEST_DATABASE_URL=postgresql+psycopg://calling_agent:$db_password@127.0.0.1:55432/calling_agent_test"
+            echo "ADMIN_PASSWORD=$admin_password"
+            echo "VOICE_TEST_ADMIN_PASSWORD=$admin_password"
+            echo "VOICE_TTS_PROVIDER=mock"
+            echo "NO_COLOR=1"
+          } >> "$GITHUB_ENV"
+          POSTGRES_PASSWORD="$db_password" docker compose up -d --wait db
+          POSTGRES_PASSWORD="$db_password" docker compose exec -T db createdb -U calling_agent calling_agent_test
+      - name: Test Python and database migrations
+        run: |
+          python -m pip install -r backend/requirements-dev.txt
+          python -m pip check
+          python -m alembic upgrade head
+          python -m alembic check
+          python -m pytest -q
+      - name: Build the web app and prepare the browser
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Run browser integration tests
+        run: |
+          python -m backend.app.db.seed
+          python -m backend.app.knowledge.seed
+          python -m uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000 --ws-max-size 8192 --no-access-log > /tmp/real-estate-api.log 2>&1 &
+          npm --prefix frontend run dev > /tmp/real-estate-web.log 2>&1 &
+          trap 'cat /tmp/real-estate-api.log /tmp/real-estate-web.log' ERR
+          curl --retry 45 --retry-delay 1 --retry-connrefused --retry-all-errors -fsS http://127.0.0.1:5173/api/v1/voice/config
+          npm --prefix frontend run test:e2e

@@ -1,8 +1,9 @@
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Literal
 
-from fastapi import APIRouter, FastAPI
+from fastapi import APIRouter, Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from httpx2 import AsyncClient
 from psycopg.errors import UndefinedTable
@@ -12,10 +13,13 @@ from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.orm import sessionmaker
 from starlette.exceptions import HTTPException
 
+from backend.app.admin.retention import retention_loop
+from backend.app.admin.router import router as admin_router
 from backend.app.agent.router import router as agent_router
 from backend.app.agent.service import ConversationAgent
 from backend.app.agent.tools import AgentTools
 from backend.app.appointments.router import router as appointment_router
+from backend.app.core.access import RateLimits, limit_api, require_admin
 from backend.app.core.config import Settings, get_settings
 from backend.app.core.errors import (
     ApiError,
@@ -27,7 +31,7 @@ from backend.app.core.errors import (
 )
 from backend.app.core.logging import configure_logging, log_request
 from backend.app.core.llm import GeminiLlm
-from backend.app.db.models import AgentTurn, KnowledgeChunk, Property, VoiceSession
+from backend.app.db.models import AdminSession, AgentTurn, KnowledgeChunk, Property, VoiceSession, VoiceTiming
 from backend.app.db.session import DatabaseSession, make_engine
 from backend.app.knowledge.router import router as knowledge_router
 from backend.app.knowledge.service import make_knowledge_service
@@ -49,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = make_engine(settings.database_url.get_secret_value())
         app.state.settings = settings
+        app.state.rates = RateLimits()
         app.state.sessions = sessionmaker(engine, expire_on_commit=False)
         app.state.knowledge = make_knowledge_service(settings)
         tools = AgentTools(app.state.knowledge, engine, settings.agent_knowledge_timeout_seconds)
@@ -60,13 +65,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             async with AsyncClient(timeout=8) as client:
                 stt, tts = speech_providers(settings, client)
                 app.state.voice = VoiceRuntime(app.state.sessions, app.state.agent, stt, tts,
-                                               provider_profile(settings), set())
-                yield
+                                               provider_profile(settings), set(), app.state.rates)
+                retention = asyncio.create_task(retention_loop(
+                    app.state.sessions, settings.conversation_retention_days, app.state.voice.active,
+                ))
+                try:
+                    yield
+                finally:
+                    retention.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await retention
         finally:
             tools.close()
             engine.dispose()
 
-    app = FastAPI(title="AI Calling Agent Business API", version="0.4.0", lifespan=lifespan)
+    app = FastAPI(title="AI Calling Agent Business API", version="1.0.0", lifespan=lifespan)
+    app.middleware("http")(limit_api)
     app.middleware("http")(log_request)
     app.add_exception_handler(ApiError, handle_api_error)
     app.add_exception_handler(RequestValidationError, handle_validation_error)
@@ -84,6 +98,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             db.execute(select(KnowledgeChunk.id).limit(1))
             db.execute(select(AgentTurn.id).limit(1))
             db.execute(select(VoiceSession.conversation_id).limit(1))
+            db.execute(select(VoiceTiming.conversation_id).limit(1))
+            db.execute(select(AdminSession.token_hash).limit(1))
         except ProgrammingError as exc:
             if isinstance(exc.orig, UndefinedTable):
                 raise ApiError(503, "database_not_migrated", "Apply the database migrations.") from exc
@@ -95,9 +111,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         503: {"model": ErrorResponse},
     })
     api.include_router(property_router)
-    api.include_router(appointment_router)
-    api.include_router(knowledge_router)
-    api.include_router(agent_router)
+    admin_only = [Depends(require_admin)]
+    api.include_router(appointment_router, dependencies=admin_only)
+    api.include_router(knowledge_router, dependencies=admin_only)
+    api.include_router(agent_router, dependencies=admin_only)
     api.include_router(voice_router)
+    api.include_router(admin_router)
     app.include_router(api)
     return app

@@ -236,3 +236,23 @@ class VoiceSession(Base):
     consent_version: Mapped[str] = mapped_column(sa.String(32))
     provider_profile: Mapped[str] = mapped_column(sa.String(80))
     consented_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
+
+
+class AdminSession(Base):
+    __tablename__ = "admin_sessions"
+
+    token_hash: Mapped[str] = mapped_column(sa.String(64), primary_key=True)
+    credential_hash: Mapped[str] = mapped_column(sa.String(64))
+    expires_at: Mapped[datetime] = mapped_column(index=True)
+
+
+class VoiceTiming(Base):
+    __tablename__ = "voice_timings"
+
+    conversation_id: Mapped[UUID] = mapped_column(sa.ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True)
+    request_id: Mapped[UUID] = mapped_column(primary_key=True)
+    transcription_ms: Mapped[float | None]
+    agent_ms: Mapped[float]
+    synthesis_ms: Mapped[float | None]
+    total_ms: Mapped[float]
+    created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now(), index=True)

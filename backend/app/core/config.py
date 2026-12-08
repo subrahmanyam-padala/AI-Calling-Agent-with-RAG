@@ -7,10 +7,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
+SECRETS_DIR = Path("/run/secrets")
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True
+        env_file=".env", env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True,
+        secrets_dir=SECRETS_DIR if SECRETS_DIR.is_dir() else None, env_ignore_empty=True,
     )
 
     database_url: SecretStr
@@ -33,6 +36,10 @@ class Settings(BaseSettings):
     elevenlabs_api_key: SecretStr | None = None
     elevenlabs_voice_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,80}$")
     elevenlabs_model: str = "eleven_flash_v2_5"
+    admin_password: SecretStr | None = None
+    admin_cookie_secure: bool = False
+    conversation_retention_days: int = Field(default=30, ge=1, le=3650)
+    public_voice_enabled: bool = True
 
     @model_validator(mode="after")
     def validate_rag_settings(self) -> "Settings":
@@ -49,6 +56,13 @@ class Settings(BaseSettings):
         if self.voice_tts_provider == "elevenlabs" and not (self.elevenlabs_api_key and self.elevenlabs_voice_id):
             raise ValueError("ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID are required for ElevenLabs")
         return self
+
+    @field_validator("admin_password")
+    @classmethod
+    def validate_admin_password(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not 16 <= len(value.get_secret_value()) <= 256:
+            raise ValueError("ADMIN_PASSWORD must contain 16 to 256 characters")
+        return value
 
     @field_validator("database_url")
     @classmethod

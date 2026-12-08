@@ -1,0 +1,9 @@
+**
+!backend
+!backend/app/**
+!backend/migrations/**
+!backend/knowledge_samples/**
+!backend/requirements*.txt
+!backend/Dockerfile
+!alembic.ini
+**/__pycache__

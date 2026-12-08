@@ -24,14 +24,23 @@ def config(request: Request) -> dict:
         processors.append("Gemini may receive transcripts and relevant excerpts to process requests.")
     return {"consent_version": CONSENT_VERSION, "stt_provider": settings.voice_stt_provider,
             "tts_provider": settings.voice_tts_provider, "provider_profile": provider_profile(settings),
-            "processors": processors}
+            "processors": processors, "enabled": settings.public_voice_enabled}
 
 
 @router.websocket("/ws")
 async def audio_socket(socket: WebSocket) -> None:
+    if not socket.app.state.settings.public_voice_enabled:
+        await socket.close(1008)
+        return
     origin = socket.headers.get("origin")
     allowed = {value.strip() for value in socket.app.state.settings.voice_allowed_origins.split(",")}
     if origin is not None and origin not in allowed:
         await socket.close(1008)
+        return
+    address = socket.client.host if socket.client else "unknown"
+    if socket.app.state.rates.consume(address, "voice_connect", 30):
+        await socket.accept()
+        await socket.send_json({"type": "error", "code": "rate_limited", "message": "Too many calls. Try again shortly."})
+        await socket.close(1013)
         return
     await VoiceSocket(socket, socket.app.state.voice).run()

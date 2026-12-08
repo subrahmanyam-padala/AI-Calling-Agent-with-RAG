@@ -51,9 +51,10 @@ def upload(client: TestClient, filename: str, data: bytes):
 
 
 @pytest.fixture(scope="session")
-def knowledge_settings(migrated_url):
+def knowledge_settings(migrated_url, admin_password):
     return Settings(
         database_url=SecretStr(migrated_url.render_as_string(hide_password=False)), rag_answer_provider="local",
+        admin_password=admin_password, admin_cookie_secure=False,
         rag_chunk_size=600, rag_chunk_overlap=80, rag_min_similarity=Settings.model_fields["rag_min_similarity"].default,
     )
 
@@ -64,14 +65,14 @@ def embeddings(knowledge_settings):
 
 
 @pytest.fixture
-def rag_client(engine, knowledge_settings, embeddings):
+def rag_client(engine, knowledge_settings, embeddings, sign_in):
     with engine.begin() as connection:
         connection.execute(text("TRUNCATE knowledge_documents CASCADE"))
     app = create_app(knowledge_settings)
     service = KnowledgeService(knowledge_settings, embeddings)
     app.dependency_overrides[get_knowledge_service] = lambda: service
     with TestClient(app) as client:
-        yield client
+        yield sign_in(client)
 
 
 @pytest.mark.parametrize("content_type", ["text/plain", "text/markdown"])

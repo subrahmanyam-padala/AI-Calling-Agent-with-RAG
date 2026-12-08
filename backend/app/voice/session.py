@@ -7,12 +7,15 @@ from uuid import UUID, uuid4
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.app.agent.schemas import TurnRequest
 from backend.app.agent.service import ConversationAgent, end_conversation
+from backend.app.core.access import RateLimits
 from backend.app.core.errors import ApiError
 from backend.app.core.logging import logger
+from backend.app.db.models import VoiceTiming
 from backend.app.voice.audio import TurnDetector
 from backend.app.voice.protocol import CONSENT_VERSION, CONTROLS, Confirm, PlaybackDone, Start
 from backend.app.voice.providers import Speech, SpeechError, Synthesizer, Transcriber
@@ -29,6 +32,7 @@ class VoiceRuntime:
     synthesizer: Synthesizer
     profile: str
     active: set[UUID]
+    rates: RateLimits
 
 
 @dataclass(frozen=True)
@@ -163,6 +167,9 @@ class VoiceSocket:
             await self._send("state", status="listening")
 
     async def _enqueue(self, job: AudioJob | Confirm) -> None:
+        if self.runtime.rates.consume(str(self.call.id), "voice_turn", 40):
+            await self._error("rate_limited", "Too many voice turns. Try again shortly.")
+            return
         try:
             self.jobs.put_nowait(job)
         except asyncio.QueueFull:
@@ -253,6 +260,10 @@ class VoiceSocket:
         fields = {"transcription_ms": transcription_ms, "agent_ms": agent_ms, "synthesis_ms": synthesis_ms,
                   "total_ms": _elapsed(endpoint_at)}
         logger.info("voice_turn_latency", extra={"fields": {**fields, "request_id": str(request_id)}})
+        try:
+            await asyncio.to_thread(self._save_timing, request_id, fields)
+        except Exception as exc:
+            logger.warning("voice_timing_failed", extra={"fields": {"error_type": type(exc).__name__}})
         if not self.ending:
             await self._send("latency", request_id=str(request_id), **fields)
             if not self.paused and generation == self.generation and self.playing is None:
@@ -261,6 +272,11 @@ class VoiceSocket:
     def _agent_turn(self, request: TurnRequest):
         with self.runtime.sessions() as db:
             return self.runtime.agent.turn(db, self.call.id, request, channel="browser_voice")
+
+    def _save_timing(self, request_id: UUID, fields: dict) -> None:
+        with self.runtime.sessions.begin() as db:
+            db.execute(insert(VoiceTiming).values(conversation_id=self.call.id, request_id=request_id, **fields)
+                       .on_conflict_do_nothing())
 
     async def _end(self) -> bool:
         self.ending = True

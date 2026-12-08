@@ -100,7 +100,7 @@ def test_knowledge_answers_keep_source_citations(client, engine):
     assert result["citations"][0]["document_id"] == upload.json()["document_id"]
 
 
-def test_booking_uses_persisted_draft_and_exact_confirmation(client, engine, migrated_url):
+def test_booking_uses_persisted_draft_and_exact_confirmation(client, engine, migrated_url, sign_in, admin_password):
     conversation = start(client)
     result = turn(client, conversation, "Book a viewing for unit A-302")
     assert result["pending_confirmation"] is None
@@ -114,8 +114,10 @@ def test_booking_uses_persisted_draft_and_exact_confirmation(client, engine, mig
     assert available["pending_confirmation"] == pending
     assert count_rows(engine, Appointment) == 0
 
-    fresh = Settings(database_url=SecretStr(migrated_url.render_as_string(hide_password=False)), agent_router="local")
+    fresh = Settings(database_url=SecretStr(migrated_url.render_as_string(hide_password=False)), agent_router="local",
+                     admin_password=admin_password, admin_cookie_secure=False)
     with TestClient(create_app(fresh)) as restarted:
+        sign_in(restarted)
         assert restarted.get(f"{BASE}/{conversation}").json()["pending_confirmation"] == pending
         assert turn(restarted, conversation, "yes")["appointment"] is None
         assert turn(restarted, conversation, "confirm", confirmation_id=str(uuid4()))["appointment"] is None

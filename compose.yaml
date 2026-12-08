@@ -1,10 +1,30 @@
+x-api: &api
+  image: real-estate-voice-api:local
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+    args:
+      INSTALL_VOSK: ${INSTALL_VOSK:-false}
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-calling_agent}:${POSTGRES_PASSWORD:-}@db:5432/${POSTGRES_DB:-calling_agent}
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    ADMIN_COOKIE_SECURE: ${ADMIN_COOKIE_SECURE:-false}
+    VOICE_STT_PROVIDER: ${VOICE_STT_PROVIDER:-mock}
+    VOICE_TTS_PROVIDER: ${VOICE_TTS_PROVIDER:-browser}
+    VOICE_ALLOWED_ORIGINS: ${VOICE_ALLOWED_ORIGINS:-http://127.0.0.1:${WEB_PORT:-8080},http://localhost:${WEB_PORT:-8080},http://127.0.0.1:5173,http://localhost:5173}
+  volumes:
+    - model_cache:/app/.model-cache
+
 services:
   db:
     image: pgvector/pgvector:0.8.7-pg18-trixie
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-calling_agent}
       POSTGRES_USER: ${POSTGRES_USER:-calling_agent}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for local PostgreSQL}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
     volumes:
@@ -15,5 +35,34 @@ services:
       timeout: 3s
       retries: 20
 
+  migrate:
+    <<: *api
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *api
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      interval: 5s
+      timeout: 4s
+      start_period: 25s
+      retries: 15
+
+  web:
+    build:
+      context: frontend
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+
 volumes:
   postgres_data:
+  model_cache:

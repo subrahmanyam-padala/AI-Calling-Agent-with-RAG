@@ -1,12 +1,27 @@
 # AI Calling Agent with RAG
 
-A voice support agent for real estate. The browser console and text API use the same agent to answer policy questions with citations, check live rent and availability, book confirmed viewings, and queue requests for human support. See [BUILD_STATE.md](BUILD_STATE.md) for verification results and the current approval gate.
+Real-estate teams answer the same policy questions repeatedly while keeping rent, inventory, and viewing availability current. This application answers those questions in a browser call and checks the live catalog before presenting prices or booking a viewing. A management dashboard gives staff access to the documents, inventory, appointments, call transcripts, and outcomes behind each answer.
+
+[Watch the recorded demo](docs/media/demo.webm) · [Set up locally](#local-setup-with-powershell-and-docker-desktop) · [Read the evaluation](#release-evaluation)
+
+The screen recording uses two synthetic microphone questions, real offline Vosk recognition, device-local speech, pgvector retrieval, and the live pricing tool. The recording is silent, with the actual questions, replies, and citations shown in the browser transcript.
+
+| Voice console | Administrator dashboard |
+| --- | --- |
+| ![Browser call displaying cited policy and live pricing replies](docs/media/voice-console.png) | ![Administrator dashboard showing outcomes and latency measured from local test calls](docs/media/dashboard.png) |
+
+## Features
+
+- Browser calls with microphone consent, interruption, pause, reconnect, transcripts, and summaries.
+- Cited answers from PDF, TXT, and Markdown, with an insufficient-evidence response when the indexed material cannot answer the question.
+- Live rent and inventory checks, explicit viewing confirmation, transaction-safe booking, and a human support queue.
+- Administrator access to document and catalog management, appointment cancellation, transcript cleanup, and measured tool outcomes and voice latency.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    UI[React voice console] -->|REST| API[FastAPI modular monolith]
+    UI[React voice console and administrator dashboard] -->|REST via Nginx| API[FastAPI modular monolith]
     UI <-->|WebSocket audio and transcripts| Voice[Voice session and turn detection]
     Voice <--> Speech[STT and TTS interfaces]
     Voice --> Agent[LangGraph conversation workflow]
@@ -20,6 +35,8 @@ flowchart LR
     Business <--> DB[(PostgreSQL and pgvector)]
     Knowledge <--> DB
     Agent <--> DB
+    API --> Admin[Administrator access, management, and retention]
+    Admin <--> DB
 ```
 
 FastAPI runs the business services, knowledge engine, and text agent in one backend process. Live inventory and appointment results come from PostgreSQL. The knowledge engine provides cited evidence for policies and FAQs. The agent routes each request to the appropriate source and checks customer confirmation before it creates an appointment.
@@ -39,12 +56,14 @@ backend/
     knowledge/       Document ingestion, embeddings, retrieval, and answers
     agent/           Text routing, tools, confirmation, and conversation history
     voice/           WebSocket lifecycle, consent, turn detection, and speech adapters
+    admin/           Management APIs, analytics, and retention
   knowledge_samples/ Fictional policies, amenities, pricing rules, and FAQs
   migrations/        Alembic environment and versioned schema
   tests/             API and PostgreSQL integration tests
   requirements*.txt  Runtime and test dependencies
-compose.yaml         Local PostgreSQL for Docker Desktop
-frontend/            React voice console, AudioWorklet, and Playwright tests
+compose.yaml         Database, migrations, API, and web container
+frontend/            React consoles, AudioWorklet, and Playwright tests
+docs/media/          Recorded end-to-end demo and screenshots
 ```
 
 The React and TypeScript console uses Vite for local development and builds.
@@ -65,15 +84,18 @@ The React and TypeScript console uses Vite for local development and builds.
 | `knowledge_documents` | File name, media type, and unique SHA-256 content hash. |
 | `knowledge_chunks` | Document foreign key, per-document ordinal, nullable PDF page, normalized text, and a 384-dimensional pgvector embedding. |
 | `voice_sessions` | Conversation reference, consent version and timestamp, provider configuration, and hashed reconnect credential. |
+| `voice_timings` | One measured telemetry row per call turn, removed with the conversation. |
+| `admin_sessions` | Hashed opaque session credentials and expiration. |
 
 Appointments use timezone-aware timestamps and half-open intervals, so a viewing can start at the instant another ends. The database protects against concurrent overlap even when requests reach separate backend processes. The transaction also locks the unit and availability rows while it verifies that the unit is available by the requested viewing start. If a booking conflicts, the transaction rolls back any new customer it created. [PostgreSQL range constraints](https://www.postgresql.org/docs/18/rangetypes.html#RANGETYPES-CONSTRAINT) · [SQLAlchemy PostgreSQL dialect](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html)
 
 ## Local setup with PowerShell and Docker Desktop
 
-Run these commands from the repository root with Python 3.13 installed and the Docker Desktop Linux engine running. Generate `.env` once for a fresh database volume. Keep that file for subsequent starts because PostgreSQL sets the password when the volume is initialized. [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) · [PostgreSQL Docker image](https://hub.docker.com/_/postgres)
+Run these commands from the repository root with Docker Desktop's Linux engine running. Generate `.env` once for a fresh database volume. Keep that file for subsequent starts because PostgreSQL sets the password when the volume is initialized. If you already have `.env`, keep its database settings and add a generated `ADMIN_PASSWORD` of at least 16 characters. [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/) · [Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/)
 
 ```powershell
 $moduleDbPassword = [guid]::NewGuid().ToString('N')
+$moduleAdminPassword = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
 @"
 POSTGRES_DB=calling_agent
 POSTGRES_USER=calling_agent
@@ -81,9 +103,22 @@ POSTGRES_PORT=55432
 POSTGRES_PASSWORD=$moduleDbPassword
 DATABASE_URL=postgresql+psycopg://calling_agent:${moduleDbPassword}@127.0.0.1:55432/calling_agent
 TEST_DATABASE_URL=postgresql+psycopg://calling_agent:${moduleDbPassword}@127.0.0.1:55432/calling_agent_test
+ADMIN_PASSWORD=$moduleAdminPassword
 LOG_LEVEL=INFO
 "@ | Set-Content -Encoding ascii .env
 
+docker compose up --build -d --wait
+docker compose exec -T api python -m backend.app.db.seed
+docker compose exec -T api python -m backend.app.knowledge.seed
+```
+
+Open `http://127.0.0.1:8080` for calling and `http://127.0.0.1:8080/admin` for management. Sign in with the password from your local `.env`. The first knowledge seed downloads the public BGE model into the persistent model cache. The other containers wait for Alembic to finish and for the API to become healthy. Stop the local stack with `docker compose stop`.
+
+### Native development and tests
+
+Use Python 3.13 and Node.js 22.12 or newer on the Node 22 line. Start only the database from Compose if you want to run the API and Vite directly.
+
+```powershell
 docker compose up -d --wait db
 docker compose exec -T db createdb -U calling_agent calling_agent_test
 
@@ -98,7 +133,7 @@ py -3.13 -m venv .venv
 
 If you already set up Module 1, reuse your `.env` and database volume. Rerun `docker compose up -d --wait db` to use the pgvector image, install the updated dependencies, apply the migration, and run the knowledge seed. Run `createdb` once per volume. Both seeds can be rerun. The first knowledge seed or query downloads the public BGE embedding model. The local answer path and tests can then run from the model cache without a paid API.
 
-If you already set up Module 2, install the updated dependencies and run `alembic upgrade head` to add the conversation schema. Existing catalog and knowledge data can be reused.
+For an existing database, install the updated dependencies and run `alembic upgrade head`. The migrations preserve existing catalog, knowledge, and conversation records.
 
 To open the browser console, keep the API running and use a second PowerShell window. Use Node.js 22.12 or newer on the Node 22 line.
 
@@ -132,10 +167,14 @@ For a native PostgreSQL install, make pgvector available on the server and use s
 | `VOICE_VOSK_MODEL` | Path to the unpacked Vosk model. Defaults to `.model-cache/vosk-model-small-en-us-0.15`. |
 | `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL` | Deepgram API key and optional model override. Defaults to `nova-3`. |
 | `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `ELEVENLABS_MODEL` | ElevenLabs API key, voice ID, and optional model override. Defaults to `eleven_flash_v2_5`. |
+| `ADMIN_PASSWORD`, `ADMIN_COOKIE_SECURE` | Administrator credential and optional HTTPS-only cookie flag. Use a generated password. Set the cookie flag to `true` behind HTTPS. |
+| `CONVERSATION_RETENTION_DAYS` | Retention window for conversations. Defaults to `30`. |
+| `PUBLIC_VOICE_ENABLED` | Enables the public browser voice endpoint. Defaults to `true`. |
+| `WEB_PORT` | Loopback host port for the Compose web container. Defaults to `8080`. |
 
 ## API
 
-Open Swagger at `http://127.0.0.1:8000/docs` or fetch the schema from `/openapi.json`. Run the current API on loopback with fictional data because access controls are scheduled for Module 5.
+When running the API directly, open Swagger at `http://127.0.0.1:8000/docs` or fetch `/openapi.json`. The public API exposes property and availability reads and the consented browser call. Management, text conversations, direct appointment operations, and knowledge operations require an administrator session. Send `X-Admin-Request: 1` for administrator writes, including login and logout.
 
 | Method and path | Behavior |
 | --- | --- |
@@ -157,6 +196,23 @@ Open Swagger at `http://127.0.0.1:8000/docs` or fetch the schema from `/openapi.
 | `WS /api/v1/voice/ws` | Start or resume a consented browser call, stream audio frames, and receive turn, playback, and latency events. |
 | `GET /health/live` | Verify the HTTP process can respond. |
 | `GET /health/ready` | Verify PostgreSQL and the business, knowledge, agent, and voice schemas are reachable. |
+| `POST /api/v1/admin/login`, `POST /api/v1/admin/logout` | Open or revoke the cookie-backed administrator session. |
+| `GET /api/v1/admin/analytics` | Return measured tool outcome counts and voice stage medians and p95 values for the chosen period. |
+| `GET /api/v1/admin/documents`, `DELETE /api/v1/admin/documents/{id}` | List indexed files with chunk counts or delete a file and its chunks. |
+| `POST /api/v1/admin/properties`, `PUT/DELETE /api/v1/admin/properties/{id}`, `POST /api/v1/admin/properties/{id}/units` | Create, edit, or delete a property and add its units. |
+| `PUT/DELETE /api/v1/admin/units/{id}`, `PUT /api/v1/admin/units/{id}/availability` | Edit or remove a unit and update its live availability. |
+| `GET /api/v1/admin/appointments`, `POST /api/v1/admin/appointments/{id}/cancel` | List and cancel viewings. |
+| `GET /api/v1/admin/conversations`, `DELETE /api/v1/admin/conversations/{id}`, `POST /api/v1/admin/conversations/purge` | List, delete, or purge retained conversations. |
+| `POST /api/v1/admin/escalations/{id}/resolve` | Mark a queued human support request as resolved. |
+
+For PowerShell API requests, use the public web origin or the direct API URL and keep the cookie in a web request session. Enter the test administrator password locally into `$adminPassword` before this example.
+
+```powershell
+$apiUrl = 'http://127.0.0.1:8000/api/v1'
+$adminHeaders = @{ 'X-Admin-Request' = '1' }
+$loginBody = @{ password = $adminPassword } | ConvertTo-Json -Compress
+Invoke-RestMethod "$apiUrl/admin/login" -Method Post -Headers $adminHeaders -ContentType 'application/json' -Body $loginBody -SessionVariable adminSession
+```
 
 ## Knowledge engine
 
@@ -165,10 +221,8 @@ Upload limits are 5 MiB, 50 PDF pages, 200,000 normalized characters, and 500 ch
 pgvector ranks chunks by exact cosine similarity. The answer flow applies an evidence threshold and checks that useful query terms appear in the selected excerpt. That guard favors abstention when a retrieved passage mentions the subject but lacks the requested fact. It can also reject a heavily paraphrased question. The server assembles answers from verbatim excerpts and populates citation metadata from PostgreSQL. Text from uploaded documents is treated as data, and chunks matching instruction-like patterns are excluded from the answer candidates. In Gemini mode, eligible excerpts and the question are sent to the provider, which returns excerpt IDs without tool access.
 
 ```powershell
-curl.exe -F 'file=@backend/knowledge_samples/pricing-rules.md' 'http://127.0.0.1:8000/api/v1/knowledge/documents'
-
 $ragBody = @{ question = 'How much is the standard security deposit?' } | ConvertTo-Json -Compress
-Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/knowledge/answer' -Method Post -ContentType 'application/json' -Body $ragBody
+Invoke-RestMethod "$apiUrl/knowledge/answer" -Method Post -Headers $adminHeaders -WebSession $adminSession -ContentType 'application/json' -Body $ragBody
 
 .\.venv\Scripts\python.exe -m pytest -q -s backend/tests/test_knowledge.py::test_knowledge_evaluation
 ```
@@ -194,8 +248,8 @@ Send a new `request_id` for each new message and reuse that ID and payload for r
 The local text router recognizes common English phrasing, catalog names, unit numbers, and optional structured fields such as `property_id`, `unit_id`, `appointment_id`, and `booking`. For precise booking input, `booking` accepts `unit_id`, `starts_at`, `ends_at`, `name`, and `email`. A human handoff is a durable queued ticket linked to the transcript. Notifications and a support operator interface belong to a later integration.
 
 ```powershell
-$agentApi = 'http://127.0.0.1:8000/api/v1/conversations'
-$agentConversation = Invoke-RestMethod $agentApi -Method Post
+$agentApi = "$apiUrl/conversations"
+$agentConversation = Invoke-RestMethod $agentApi -Method Post -Headers $adminHeaders -WebSession $adminSession
 $agentTurnUrl = "$agentApi/$($agentConversation.id)/turns"
 
 $agentStart = [DateTimeOffset]::UtcNow.AddDays(2).ToString('yyyy-MM-ddTHH:mm:sszzz')
@@ -203,14 +257,14 @@ $agentDraft = @{
     request_id = [guid]::NewGuid()
     message = "Book a viewing for unit A-302 on $agentStart; name: Demo Viewer; email: viewer@example.com"
 } | ConvertTo-Json -Compress
-$agentProposal = Invoke-RestMethod $agentTurnUrl -Method Post -ContentType 'application/json' -Body $agentDraft
+$agentProposal = Invoke-RestMethod $agentTurnUrl -Method Post -Headers $adminHeaders -WebSession $adminSession -ContentType 'application/json' -Body $agentDraft
 
 $agentConsent = @{
     request_id = [guid]::NewGuid()
     message = 'confirm'
     confirmation_id = $agentProposal.pending_confirmation.id
 } | ConvertTo-Json -Compress
-Invoke-RestMethod $agentTurnUrl -Method Post -ContentType 'application/json' -Body $agentConsent
+Invoke-RestMethod $agentTurnUrl -Method Post -Headers $adminHeaders -WebSession $adminSession -ContentType 'application/json' -Body $agentConsent
 ```
 
 ## Browser voice
@@ -239,9 +293,65 @@ In **Mock microphone mode**, any detected utterance becomes “What is the rent 
 
 ### Voice tests and timing
 
-Start the API with both voice providers set to `mock`, then run Vite. From `frontend/`, run `npm.cmd run build` and `npm.cmd run test:e2e`. Set `VOICE_BROWSER_CHANNEL=msedge` to use installed Microsoft Edge, or install the Playwright Chromium browser with `npm.cmd exec playwright install chromium`. The browser test uses a generated fake microphone WAV. For Vosk verification, start the API with `VOICE_STT_PROVIDER=vosk` and set `VOICE_BROWSER_AUDIO` in the test shell to a 16 kHz mono PCM WAV saying “What is the rent at Cedar Court?” Use a short lead-in and at least 15 seconds of trailing silence so the fixture loop leaves time for cold model loading and playback startup. Use `VOICE_TTS_PROVIDER=browser` to verify a local device voice or `mock` to verify returned audio clips. [Playwright browser options](https://playwright.dev/docs/browsers)
+Start the API with both voice providers set to `mock`, seed the isolated demo catalog, then run Vite or the Compose stack. From `frontend/`, run `npm.cmd run build` and `npm.cmd run test:e2e`. Set `VOICE_TEST_ADMIN_PASSWORD` in the test shell to the running test server's administrator password to enable the management test. Set `VOICE_UI_URL` to `http://127.0.0.1:8080` to test Compose. Set `VOICE_BROWSER_CHANNEL=msedge` to use installed Microsoft Edge, or install Chromium with `npm.cmd exec playwright install chromium`. [Playwright browser options](https://playwright.dev/docs/browsers)
+
+For Vosk verification, set `VOICE_STT_PROVIDER=vosk` on the API, and set `VOICE_BROWSER_AUDIO` in the test shell to a 16 kHz mono PCM WAV saying “What is the rent at Cedar Court?” Use a short lead-in and at least 15 seconds of trailing silence so the loop leaves time for cold model loading. Use `VOICE_TTS_PROVIDER=browser` to verify a local device voice or `mock` to verify returned audio clips.
 
 The console measures transcription, agent processing, server-side speech generation, and browser playback startup. The server total starts at the detected end of the utterance, so it excludes the silence used to detect the boundary and the time before audio starts playing. Browser synthesis reports playback startup on the client instead of a server synthesis time. See [BUILD_STATE.md](BUILD_STATE.md) for the measured smoke-test samples.
+
+## Deployment and data access
+
+The packaged stack uses a non-root Python image for the API, a Node build stage for the React app, Nginx for static files and WebSocket proxying, and PostgreSQL with pgvector. Only the web and database loopback ports are published. The migration container runs before the API starts, and the web container waits for API readiness. [Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/) · [Nginx WebSocket proxying](https://nginx.org/en/docs/http/websocket.html)
+
+For a single-server HTTPS deployment, place a TLS reverse proxy in front of the web loopback port and forward WebSocket upgrade requests. Set `VOICE_ALLOWED_ORIGINS` to the deployed HTTPS origin and set `ADMIN_COOKIE_SECURE=true`. Keep the API on the private Compose network and contain access to the database loopback port. Example secrets overlay setup with PowerShell:
+
+```powershell
+$deployDbSecret = [guid]::NewGuid().ToString('N')
+$deployAdminSecret = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
+New-Item -ItemType Directory -Path '.secrets' -Force | Out-Null
+Set-Content -LiteralPath '.secrets/postgres_password' -Value $deployDbSecret -Encoding ascii -NoNewline
+Set-Content -LiteralPath '.secrets/admin_password' -Value $deployAdminSecret -Encoding ascii -NoNewline
+Set-Content -LiteralPath '.secrets/database_url' -Value "postgresql+psycopg://calling_agent:${deployDbSecret}@db:5432/calling_agent" -Encoding ascii -NoNewline
+$env:VOICE_ALLOWED_ORIGINS = 'https://voice.example.com'
+docker compose -f compose.yaml -f compose.secrets.yaml up --build -d --wait
+```
+
+Generate these files for a fresh database volume or use the existing database password and URL. The overlay mounts the database URL and administrator credential as files. The API also reads optional speech or Gemini secrets from files named after their settings in `/run/secrets`. For a local demo, use the base Compose file and a gitignored `.env`. The HTTPS-only cookie in the overlay requires a TLS reverse proxy. [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/) · [Pydantic settings](https://pydantic.dev/docs/validation/latest/concepts/pydantic_settings/)
+
+Administrator sessions expire after eight hours and are revoked on logout or password rotation. Cookies are HTTP-only and SameSite Strict. Authenticated mutations require the `X-Admin-Request` header. The single-process rate limiter caps login attempts per client, API requests per client, voice connections per client, and turns per voice session. When deploying behind multiple proxies, configure the trusted client-IP chain before relying on per-IP limits. The public voice endpoint can be disabled with `PUBLIC_VOICE_ENABLED=false`.
+
+The API purges expired conversations at startup and hourly. It uses the closing time, latest agent turn, or start time, in that order. Administrators can delete an individual conversation or run the retention purge from the dashboard. Both delete transcripts, tool receipts, voice consent, timing events, and the related support ticket. They preserve booking and customer records referenced by the business workflow. Backup expiration is managed separately. To run retention manually with the API stopped and the database reachable, use `python -m backend.app.admin.retention`.
+
+## Release evaluation
+
+The following results come from the seeded PostgreSQL and pgvector test database using real local embeddings and local agent routing. The labeled cases are small regression fixtures, so these counts describe the tested scenarios.
+
+| Measure | Observed result |
+| --- | ---: |
+| Relevant chunk at rank 1 and in top 5 | 8/8 at each cutoff |
+| Correct supported answers and verifiable citations | 8/8 each |
+| Unsupported questions correctly declined | 6/6 |
+| Expected tool selected | 6/6 |
+| Confirmed viewing created and found by the appointment tool | 3/3 |
+| Failure recovery | 1/1 appointment lookup scenario, 2/2 timeout or invalid knowledge-tool cases, and 1/1 speech test covering transcription and synthesis failures |
+
+The recorded call produced these two real offline observations. They include cold Vosk loading in the first question and exclude endpointing silence and browser audio startup. The live dashboard reports server latency percentiles for whatever calls have actually been collected.
+
+| Spoken question | Transcription | Agent | Server total |
+| --- | ---: | ---: | ---: |
+| Standard deposit | 2,793.60 ms | 812.87 ms | 3,607.83 ms |
+| Cedar Court rent | 1,579.34 ms | 135.73 ms | 1,718.36 ms |
+
+Run the [evaluation fixture](backend/tests/test_release_evaluation.py) with `python -m pytest -q -s backend/tests/test_release_evaluation.py backend/tests/test_knowledge.py::test_knowledge_evaluation`. The [GitHub Actions workflow](.github/workflows/ci.yml) runs backend tests, validates migrations, builds the frontend, and runs the browser integration suite. See [BUILD_STATE.md](BUILD_STATE.md) for the executed local checks and results.
+
+Local release verification passed 92 backend tests and all three browser scenarios against the packaged Docker Compose stack.
+
+## Known limitations and future improvements
+
+- The included knowledge set and routing fixtures cover a small English real-estate corpus. OCR, multilingual evaluation, and retrieval quality on larger corpora remain follow-up work.
+- Browser speech requires a local device voice. Vosk can take several seconds to load its model. The headless browser tests use a synthetic microphone WAV. Live cloud speech and Gemini accounts still need provider-level verification.
+- Administration uses one configured role. WebSocket ownership and rate limiting run in one process. A multi-instance deployment would need shared rate limits and session coordination. Individual staff accounts and broader audit and backup workflows are follow-up work.
+- The human support workflow queues and resolves tickets inside the dashboard. Telephony and external support notifications are future integrations.
 
 ## Dependency rationale
 
@@ -262,8 +372,9 @@ The direct dependency pins are in `backend/requirements.txt` and `backend/requir
 | LangGraph | Run the bounded typed state graph with conditional routing. PostgreSQL owns the persisted conversation and booking state. [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) |
 | WebSockets and HTTPX2 | Serve live audio and control frames and call speech APIs over asynchronous HTTP. [FastAPI WebSockets](https://fastapi.tiangolo.com/advanced/websockets/) |
 | React, TypeScript, Vite, and Playwright | Build, type-check, and exercise the browser voice console. [React release](https://react.dev/blog/2025/10/01/react-19-2) · [Vite](https://vite.dev/guide/) · [Playwright](https://playwright.dev/docs/intro) |
+| Docker Compose and Nginx | Run the application and its migrations on one host and proxy API and WebSocket traffic. [Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/) · [Nginx WebSocket proxy](https://nginx.org/en/docs/http/websocket.html) |
 
-## Implementation gates
+## Implementation history
 
 1. **Backend foundation.** Verify migrations, seed data, business APIs, and concurrent booking behavior against PostgreSQL.
 2. **Knowledge engine.** Add extraction, chunking, duplicate detection, retrieval and citations, plus an evaluation set for answerable and unsupported questions.

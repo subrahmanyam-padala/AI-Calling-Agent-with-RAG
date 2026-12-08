@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { AdminApp } from './admin'
 import { BrowserCall, type Line, type Phase, type Proposal, type Timing, type VoiceConfig } from './voice'
 import './styles.css'
 
@@ -69,7 +70,8 @@ function App() {
     <main>
       <header className="topbar">
         <div className="brand"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>Real Estate Voice Agent</div>
-        {config && <span className="mode">{config.stt_provider === 'mock' ? 'Mock microphone mode' : `${config.stt_provider === 'vosk' ? 'Offline' : 'Deepgram'} transcription`}</span>}
+        <div className="voice-nav">{config && <span className="mode">{config.stt_provider === 'mock' ? 'Mock microphone mode' : `${config.stt_provider === 'vosk' ? 'Offline' : 'Deepgram'} transcription`}</span>}
+          <a href="/admin">Administrator</a></div>
       </header>
 
       <section className="intro">
@@ -95,13 +97,14 @@ function App() {
             </div>
           )}
           <div className="controls">
-            {ready ? <button className="primary" onClick={start} disabled={!consent || !config}>Start call</button> : <>
+            {ready ? <button className="primary" onClick={start} disabled={!consent || !config?.enabled}>Start call</button> : <>
               <button className="secondary" disabled={!active} onClick={() => client.current?.setPaused(phase !== 'paused')}>
                 {phase === 'paused' ? 'Resume' : 'Pause'}
               </button>
               <button className="end" disabled={phase === 'ending' || phase === 'connecting'} onClick={() => client.current?.end()}>End call</button>
             </>}
           </div>
+          {config && !config.enabled && <p className="error" role="status">Browser calling is currently disabled.</p>}
           {error && <p className="error" role="alert">{error}</p>}
           <section className="timing" aria-label="Last reply latency">
             <h3>Last reply latency</h3>
@@ -148,4 +151,4 @@ function displayMs(value?: number | null) {
   return value === undefined || value === null ? '—' : `${value.toFixed(value < 10 ? 1 : 0)} ms`
 }
 
-createRoot(document.getElementById('root')!).render(<App />)
+createRoot(document.getElementById('root')!).render(location.pathname.startsWith('/admin') ? <AdminApp /> : <App />)
