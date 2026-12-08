@@ -1,12 +1,12 @@
 # AI Calling Agent with RAG
 
-A voice support agent for real estate. The current backend includes a text agent that answers policy questions with citations, checks live rent and availability, books confirmed viewings, and queues requests for human support. See [BUILD_STATE.md](BUILD_STATE.md) for verification results and the current approval gate.
+A voice support agent for real estate. The browser console and text API use the same agent to answer policy questions with citations, check live rent and availability, book confirmed viewings, and queue requests for human support. See [BUILD_STATE.md](BUILD_STATE.md) for verification results and the current approval gate.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    UI[React voice client and dashboard] -->|REST| API[FastAPI modular monolith]
+    UI[React voice console] -->|REST| API[FastAPI modular monolith]
     UI <-->|WebSocket audio and transcripts| Voice[Voice session and turn detection]
     Voice <--> Speech[STT and TTS interfaces]
     Voice --> Agent[LangGraph conversation workflow]
@@ -24,7 +24,7 @@ flowchart LR
 
 FastAPI runs the business services, knowledge engine, and text agent in one backend process. Live inventory and appointment results come from PostgreSQL. The knowledge engine provides cited evidence for policies and FAQs. The agent routes each request to the appropriate source and checks customer confirmation before it creates an appointment.
 
-The planned voice flow is browser audio, streaming transcription, turn detection, agent execution, and synthesized playback. Speech providers will sit behind interfaces, and the voice pipeline will support interruption and a local mock provider.
+The browser streams microphone frames to a voice session. The session detects utterance boundaries, transcribes completed utterances, and forwards the text to the agent. Replies are spoken in the browser or played from a server-generated clip. A new speech onset interrupts playback.
 
 ## Layout
 
@@ -38,14 +38,16 @@ backend/
     appointments/    Viewing creation and lookup
     knowledge/       Document ingestion, embeddings, retrieval, and answers
     agent/           Text routing, tools, confirmation, and conversation history
+    voice/           WebSocket lifecycle, consent, turn detection, and speech adapters
   knowledge_samples/ Fictional policies, amenities, pricing rules, and FAQs
   migrations/        Alembic environment and versioned schema
   tests/             API and PostgreSQL integration tests
   requirements*.txt  Runtime and test dependencies
 compose.yaml         Local PostgreSQL for Docker Desktop
+frontend/            React voice console, AudioWorklet, and Playwright tests
 ```
 
-Later modules add `backend/app/voice/`. The React and TypeScript app will live under `frontend/` and use Vite for local development and builds.
+The React and TypeScript console uses Vite for local development and builds.
 
 ## Database design
 
@@ -62,6 +64,7 @@ Later modules add `backend/app/voice/`. The React and TypeScript app will live u
 | `support_escalations` | One durable handoff ticket per conversation. |
 | `knowledge_documents` | File name, media type, and unique SHA-256 content hash. |
 | `knowledge_chunks` | Document foreign key, per-document ordinal, nullable PDF page, normalized text, and a 384-dimensional pgvector embedding. |
+| `voice_sessions` | Conversation reference, consent version and timestamp, provider configuration, and hashed reconnect credential. |
 
 Appointments use timezone-aware timestamps and half-open intervals, so a viewing can start at the instant another ends. The database protects against concurrent overlap even when requests reach separate backend processes. The transaction also locks the unit and availability rows while it verifies that the unit is available by the requested viewing start. If a booking conflicts, the transaction rolls back any new customer it created. [PostgreSQL range constraints](https://www.postgresql.org/docs/18/rangetypes.html#RANGETYPES-CONSTRAINT) · [SQLAlchemy PostgreSQL dialect](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html)
 
@@ -90,12 +93,22 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m backend.app.db.seed
 .\.venv\Scripts\python.exe -m backend.app.knowledge.seed
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000 --no-access-log
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000 --ws-max-size 8192 --no-access-log
 ```
 
 If you already set up Module 1, reuse your `.env` and database volume. Rerun `docker compose up -d --wait db` to use the pgvector image, install the updated dependencies, apply the migration, and run the knowledge seed. Run `createdb` once per volume. Both seeds can be rerun. The first knowledge seed or query downloads the public BGE embedding model. The local answer path and tests can then run from the model cache without a paid API.
 
 If you already set up Module 2, install the updated dependencies and run `alembic upgrade head` to add the conversation schema. Existing catalog and knowledge data can be reused.
+
+To open the browser console, keep the API running and use a second PowerShell window. Use Node.js 22.12 or newer on the Node 22 line.
+
+```powershell
+Set-Location frontend
+npm.cmd ci
+npm.cmd run dev
+```
+
+Open `http://127.0.0.1:5173`, accept the voice disclosure, and select **Start call**. Vite proxies REST and WebSocket requests to port 8000. Set `VOICE_API_TARGET` in the Vite process if your API uses another port. [Vite server proxy](https://vite.dev/config/server-options.html#server-proxy)
 
 For a native PostgreSQL install, make pgvector available on the server and use separate application and test databases. The migration role needs permission to install `btree_gist` and `vector` in `public` unless those extensions are already installed there. The integration tests create and clean up their own schema inside the database ending in `_test`. [PostgreSQL `btree_gist`](https://www.postgresql.org/docs/18/btree-gist.html) · [pgvector installation](https://github.com/pgvector/pgvector#installation)
 
@@ -113,6 +126,12 @@ For a native PostgreSQL install, make pgvector available on the server and use s
 | `AGENT_ROUTER` | `local` uses deterministic English routing. Set it to `gemini` to enable the Gemini intent classifier with local recovery. |
 | `AGENT_KNOWLEDGE_TIMEOUT_SECONDS` | Maximum time the text turn waits for its knowledge tool. Defaults to `15` seconds. |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | API key required when either provider is configured for Gemini, and optional model override. Defaults to `gemini-3.1-flash-lite`. |
+| `VOICE_STT_PROVIDER` | `mock` substitutes a fixed rent question, `vosk` transcribes offline, and `deepgram` sends each completed utterance to Deepgram. |
+| `VOICE_TTS_PROVIDER` | `browser` uses a local device voice, `mock` plays a short test tone, and `elevenlabs` requests synthesized MP3. Defaults to `browser`. |
+| `VOICE_ALLOWED_ORIGINS` | Comma-separated WebSocket origins. Defaults to the localhost and 127.0.0.1 Vite origins on port 5173. |
+| `VOICE_VOSK_MODEL` | Path to the unpacked Vosk model. Defaults to `.model-cache/vosk-model-small-en-us-0.15`. |
+| `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL` | Deepgram API key and optional model override. Defaults to `nova-3`. |
+| `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `ELEVENLABS_MODEL` | ElevenLabs API key, voice ID, and optional model override. Defaults to `eleven_flash_v2_5`. |
 
 ## API
 
@@ -134,8 +153,10 @@ Open Swagger at `http://127.0.0.1:8000/docs` or fetch the schema from `/openapi.
 | `GET /api/v1/conversations/{conversation_id}/messages` | Read the ordered transcript with `limit` and `offset`. |
 | `GET /api/v1/conversations/{conversation_id}/actions` | Read ordered turn intents, tool outcomes, timings, and routing fallback flags with `limit` and `offset`. |
 | `POST /api/v1/conversations/{conversation_id}/end` | Close the conversation and return its summary. Pending viewing details are cleared. |
+| `GET /api/v1/voice/config` | Return the consent version, active providers, and external processing disclosures. |
+| `WS /api/v1/voice/ws` | Start or resume a consented browser call, stream audio frames, and receive turn, playback, and latency events. |
 | `GET /health/live` | Verify the HTTP process can respond. |
-| `GET /health/ready` | Verify PostgreSQL and the business and knowledge schemas are reachable. |
+| `GET /health/ready` | Verify PostgreSQL and the business, knowledge, agent, and voice schemas are reachable. |
 
 ## Knowledge engine
 
@@ -192,6 +213,36 @@ $agentConsent = @{
 Invoke-RestMethod $agentTurnUrl -Method Post -ContentType 'application/json' -Body $agentConsent
 ```
 
+## Browser voice
+
+The microphone uses an AudioWorklet and a secure browser context such as localhost. PCM input is mono, signed 16-bit little-endian at 16 kHz, in 20 ms WebSocket frames of 640 bytes. The turn detector starts after 60 ms above its energy threshold, closes an utterance after 600 ms of silence, and caps an utterance at 15 seconds. Each completed utterance goes to one transcription request. The connection can buffer one upcoming turn while the previous turn is processing. [AudioWorklet](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorklet) · [Microphone access](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia)
+
+The first socket message is `start` with `consent: true`, `consent_version`, and `provider_profile` from `/voice/config`. The server replies with a session ID and a reconnect token. A reconnect resends both credentials and restores up to 60 messages and the active viewing proposal. Call control messages include `pause`, `resume`, and `end`. A spoken viewing request can prepare a proposal. Select **Confirm appointment** to send its ID and an explicit confirmation. A speech onset interrupts current playback and suppresses audio from an earlier reply still being generated.
+
+PostgreSQL stores consent, transcripts, replies, and summaries. The app keeps raw audio in memory while handling it. The console names any configured external processors before asking for consent. The reconnect token stays in the open tab's memory, so a full page reload starts a new call. The session guard is local to one API process.
+
+### Real speech without provider credentials
+
+From the repository root, install Vosk and download the published English model once. Set the provider before starting Uvicorn. A local OS speech voice is required for browser synthesis. [Vosk models](https://alphacephei.com/vosk/models)
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements-voice-local.txt
+New-Item -ItemType Directory -Path '.model-cache' -Force | Out-Null
+Invoke-WebRequest 'https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip' -OutFile '.model-cache/vosk-model-small-en-us-0.15.zip'
+Expand-Archive '.model-cache/vosk-model-small-en-us-0.15.zip' -DestinationPath '.model-cache'
+$env:VOICE_STT_PROVIDER = 'vosk'
+$env:VOICE_TTS_PROVIDER = 'browser'
+.\.venv\Scripts\python.exe -m uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000 --ws-max-size 8192 --no-access-log
+```
+
+In **Mock microphone mode**, any detected utterance becomes “What is the rent at Cedar Court?” Use `VOICE_TTS_PROVIDER=mock` to test audio clips without an OS voice. For cloud adapters, supply the relevant keys through the API environment or `.env`. [Deepgram transcription](https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded) · [ElevenLabs text to speech](https://elevenlabs.io/docs/api-reference/text-to-speech/convert)
+
+### Voice tests and timing
+
+Start the API with both voice providers set to `mock`, then run Vite. From `frontend/`, run `npm.cmd run build` and `npm.cmd run test:e2e`. Set `VOICE_BROWSER_CHANNEL=msedge` to use installed Microsoft Edge, or install the Playwright Chromium browser with `npm.cmd exec playwright install chromium`. The browser test uses a generated fake microphone WAV. For Vosk verification, start the API with `VOICE_STT_PROVIDER=vosk` and set `VOICE_BROWSER_AUDIO` in the test shell to a 16 kHz mono PCM WAV saying “What is the rent at Cedar Court?” Use a short lead-in and at least 15 seconds of trailing silence so the fixture loop leaves time for cold model loading and playback startup. Use `VOICE_TTS_PROVIDER=browser` to verify a local device voice or `mock` to verify returned audio clips. [Playwright browser options](https://playwright.dev/docs/browsers)
+
+The console measures transcription, agent processing, server-side speech generation, and browser playback startup. The server total starts at the detected end of the utterance, so it excludes the silence used to detect the boundary and the time before audio starts playing. Browser synthesis reports playback startup on the client instead of a server synthesis time. See [BUILD_STATE.md](BUILD_STATE.md) for the measured smoke-test samples.
+
 ## Dependency rationale
 
 The direct dependency pins are in `backend/requirements.txt` and `backend/requirements-dev.txt`. They were checked against maintainer documentation and installed together on Python 3.13 using PostgreSQL 18 with the pgvector extension.
@@ -209,8 +260,8 @@ The direct dependency pins are in `backend/requirements.txt` and `backend/requir
 | pgvector extension and Python adapter | Store embeddings in PostgreSQL and query cosine distances through SQLAlchemy. [pgvector](https://github.com/pgvector/pgvector) · [pgvector Python](https://github.com/pgvector/pgvector-python) |
 | Google Gen AI SDK | Call the optional Gemini selector with a typed JSON response schema. [Gemini structured outputs](https://ai.google.dev/gemini-api/docs/structured-output) |
 | LangGraph | Run the bounded typed state graph with conditional routing. PostgreSQL owns the persisted conversation and booking state. [LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api) |
-
-Deepgram and ElevenLabs are the candidate speech adapters. Their package versions will be selected when the corresponding module is implemented and verified.
+| WebSockets and HTTPX2 | Serve live audio and control frames and call speech APIs over asynchronous HTTP. [FastAPI WebSockets](https://fastapi.tiangolo.com/advanced/websockets/) |
+| React, TypeScript, Vite, and Playwright | Build, type-check, and exercise the browser voice console. [React release](https://react.dev/blog/2025/10/01/react-19-2) · [Vite](https://vite.dev/guide/) · [Playwright](https://playwright.dev/docs/intro) |
 
 ## Implementation gates
 

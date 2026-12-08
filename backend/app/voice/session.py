@@ -1,0 +1,314 @@
+import asyncio
+from base64 import b64encode
+from contextlib import suppress
+from dataclasses import dataclass
+from time import perf_counter
+from uuid import UUID, uuid4
+
+from fastapi import WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
+from sqlalchemy.orm import Session, sessionmaker
+
+from backend.app.agent.schemas import TurnRequest
+from backend.app.agent.service import ConversationAgent, end_conversation
+from backend.app.core.errors import ApiError
+from backend.app.core.logging import logger
+from backend.app.voice.audio import TurnDetector
+from backend.app.voice.protocol import CONSENT_VERSION, CONTROLS, Confirm, PlaybackDone, Start
+from backend.app.voice.providers import Speech, SpeechError, Synthesizer, Transcriber
+from backend.app.voice.storage import CallSnapshot, ConnectedCall, call_snapshot, connect_call
+
+SPEECH_TIMEOUT = 12
+
+
+@dataclass(frozen=True)
+class VoiceRuntime:
+    sessions: sessionmaker[Session]
+    agent: ConversationAgent
+    transcriber: Transcriber
+    synthesizer: Synthesizer
+    profile: str
+    active: set[UUID]
+
+
+@dataclass(frozen=True)
+class AudioJob:
+    pcm: bytes
+    generation: int
+    epoch: int
+    endpoint_at: float
+
+
+class VoiceSocket:
+    def __init__(self, socket: WebSocket, runtime: VoiceRuntime) -> None:
+        self.socket = socket
+        self.runtime = runtime
+        self.detector = TurnDetector()
+        self.jobs: asyncio.Queue[AudioJob | Confirm] = asyncio.Queue(maxsize=1)
+        self.send_lock = asyncio.Lock()
+        self.paused = False
+        self.ending = False
+        self.epoch = 0
+        self.generation = 0
+        self.playing: UUID | None = None
+        self.active_turn: asyncio.Task | None = None
+        self.call: ConnectedCall
+
+    async def run(self) -> None:
+        await self.socket.accept()
+        try:
+            event = await asyncio.wait_for(self.socket.receive(), timeout=10)
+            if event["type"] == "websocket.disconnect":
+                return
+            start = Start.model_validate_json((event.get("text") or "")[:2048])
+            if not start.consent or start.consent_version != CONSENT_VERSION:
+                raise ApiError(403, "consent_required", "Accept the current voice disclosure before starting a call.")
+            if start.provider_profile != self.runtime.profile:
+                raise ApiError(409, "consent_changed", "The speech configuration changed. Reload and review the voice disclosure.")
+            self.call = await asyncio.to_thread(self._connect, start)
+            if self.call.id in self.runtime.active:
+                raise ApiError(409, "call_busy", "The previous connection is still closing. Try reconnecting.")
+        except (ValidationError, TimeoutError):
+            await self._reject("consent_required", "Start with a valid consent message.")
+            return
+        except ApiError as exc:
+            await self._reject(exc.code, str(exc), 1013 if exc.code == "call_busy" else 1008)
+            return
+        except Exception:
+            await self._reject("voice_unavailable", "The voice session could not be opened.", 1011)
+            return
+
+        self.runtime.active.add(self.call.id)
+        self.paused = start.paused
+        worker = None
+        try:
+            snapshot = await asyncio.to_thread(self._snapshot)
+            await self._send("session", conversation_id=str(self.call.id), resume_token=self.call.token,
+                             history=snapshot.history, pending_confirmation=snapshot.proposal, paused=self.paused)
+            worker = asyncio.create_task(self._work())
+            await self._receive()
+        except (WebSocketDisconnect, OSError):
+            pass
+        except ApiError as exc:
+            await self._reject(exc.code, str(exc))
+        finally:
+            try:
+                if worker is not None:
+                    worker.cancel()
+                    with suppress(asyncio.CancelledError, WebSocketDisconnect, OSError):
+                        await worker
+                if self.active_turn is not None:
+                    with suppress(Exception):
+                        await asyncio.shield(self.active_turn)
+            finally:
+                self.runtime.active.discard(self.call.id)
+
+    def _connect(self, start: Start) -> ConnectedCall:
+        with self.runtime.sessions() as db:
+            return connect_call(db, start, self.runtime.profile)
+
+    def _snapshot(self) -> CallSnapshot:
+        with self.runtime.sessions() as db:
+            return call_snapshot(db, self.call.id)
+
+    async def _receive(self) -> None:
+        while True:
+            event = await self.socket.receive()
+            if event["type"] == "websocket.disconnect":
+                return
+            if (frame := event.get("bytes")) is not None:
+                if not self.paused:
+                    await self._audio(frame)
+                continue
+
+            try:
+                message = event.get("text") or ""
+                control = CONTROLS.validate_json(message if len(message) <= 2048 else "")
+            except ValidationError:
+                await self._error("invalid_event", "The voice control message is invalid.")
+                continue
+
+            if isinstance(control, PlaybackDone):
+                if self.playing == control.request_id:
+                    self.playing = None
+                continue
+            if isinstance(control, Confirm):
+                if self.paused:
+                    await self._error("call_paused", "Resume the call before confirming a viewing.")
+                else:
+                    await self._enqueue(control)
+                continue
+            if control.type == "end":
+                if await self._end():
+                    return
+            elif control.type == "pause":
+                await self._pause()
+                await self._send("state", status="paused")
+            else:
+                self.paused = False
+                await self._send("state", status="listening")
+
+    async def _audio(self, frame: bytes) -> None:
+        try:
+            detection = self.detector.feed(frame)
+        except ValueError:
+            await self._error("invalid_audio", "Send 20 ms frames of 16 kHz mono PCM16 audio.")
+            return
+        if detection.started:
+            await self._interrupt()
+            await self._send("state", status="speech_detected")
+        if detection.utterance:
+            await self._enqueue(AudioJob(detection.utterance, self.generation, self.epoch, perf_counter()))
+        elif detection.finished:
+            await self._send("state", status="listening")
+
+    async def _enqueue(self, job: AudioJob | Confirm) -> None:
+        try:
+            self.jobs.put_nowait(job)
+        except asyncio.QueueFull:
+            await self._error("voice_busy", "The agent is still processing audio. Please try again in a moment.")
+
+    async def _pause(self) -> None:
+        self.paused = True
+        self.epoch += 1
+        self.detector.reset()
+        while not self.jobs.empty():
+            self.jobs.get_nowait()
+        await self._interrupt()
+
+    async def _interrupt(self) -> None:
+        self.generation += 1
+        if self.playing is not None:
+            request_id = self.playing
+            self.playing = None
+            await self._send("interrupted", request_id=str(request_id))
+
+    async def _work(self) -> None:
+        while True:
+            job = await self.jobs.get()
+            await self._process(job)
+
+    async def _process(self, job: AudioJob | Confirm) -> None:
+        transcription_ms = None
+        if isinstance(job, AudioJob):
+            endpoint_at = job.endpoint_at
+            generation = job.generation
+            request_id = uuid4()
+            await self._send("state", status="transcribing")
+            started = perf_counter()
+            try:
+                message = await asyncio.wait_for(self.runtime.transcriber.transcribe(job.pcm), timeout=SPEECH_TIMEOUT)
+                message = " ".join(message.split()).strip()
+            except (SpeechError, TimeoutError, AttributeError, TypeError):
+                await self._failed_stage("transcription_failed", "Speech recognition is unavailable. Please try again.", job.epoch)
+                return
+            if job.epoch != self.epoch:
+                return
+            if not message:
+                await self._failed_stage("no_speech", "I could not make out those words. Please try again.", job.epoch)
+                return
+            transcription_ms = _elapsed(started)
+            try:
+                request = TurnRequest(request_id=request_id, message=message)
+            except ValidationError:
+                await self._failed_stage("invalid_transcript", "Please try a shorter spoken question.", job.epoch)
+                return
+        else:
+            endpoint_at = perf_counter()
+            generation = self.generation
+            request_id = job.request_id
+            request = TurnRequest(request_id=request_id, message="confirm", confirmation_id=job.confirmation_id)
+
+        await self._send("transcript", request_id=str(request_id), text=request.message)
+        if self.paused:
+            return
+        started = perf_counter()
+        task = asyncio.create_task(asyncio.to_thread(self._agent_turn, request))
+        self.active_turn = task
+        try:
+            turn = await asyncio.shield(task)
+        except Exception:
+            await self._failed_stage("agent_failed", "The agent could not complete that turn. Please try again.")
+            return
+        finally:
+            if task.done():
+                self.active_turn = None
+        agent_ms = _elapsed(started)
+        if self.ending:
+            return
+        await self._send("turn", turn=turn.model_dump(mode="json"))
+
+        synthesis_ms = None
+        if not self.paused and generation == self.generation:
+            started = perf_counter()
+            try:
+                speech = await asyncio.wait_for(self.runtime.synthesizer.synthesize(turn.reply), timeout=SPEECH_TIMEOUT)
+                if speech.audio is not None:
+                    synthesis_ms = _elapsed(started)
+                await self._speech(request_id, generation, turn.reply, speech)
+            except (SpeechError, TimeoutError):
+                if not self.paused and generation == self.generation:
+                    await self._error("synthesis_failed", "The reply is available in the transcript. Audio playback could not be generated.")
+
+        fields = {"transcription_ms": transcription_ms, "agent_ms": agent_ms, "synthesis_ms": synthesis_ms,
+                  "total_ms": _elapsed(endpoint_at)}
+        logger.info("voice_turn_latency", extra={"fields": {**fields, "request_id": str(request_id)}})
+        if not self.ending:
+            await self._send("latency", request_id=str(request_id), **fields)
+            if not self.paused and generation == self.generation and self.playing is None:
+                await self._send("state", status="listening")
+
+    def _agent_turn(self, request: TurnRequest):
+        with self.runtime.sessions() as db:
+            return self.runtime.agent.turn(db, self.call.id, request, channel="browser_voice")
+
+    async def _end(self) -> bool:
+        self.ending = True
+        await self._pause()
+        if self.active_turn:
+            with suppress(Exception):
+                await asyncio.shield(self.active_turn)
+        try:
+            result = await asyncio.to_thread(self._end_conversation)
+        except Exception:
+            self.ending = False
+            await self._error("end_failed", "The call could not be closed. Please try End call again.")
+            return False
+        await self._send("ended", summary=result.summary)
+        await self.socket.close(1000)
+        return True
+
+    def _end_conversation(self):
+        with self.runtime.sessions() as db:
+            return end_conversation(db, self.call.id, channel="browser_voice")
+
+    async def _failed_stage(self, code: str, message: str, epoch: int | None = None) -> None:
+        if not self.ending and (epoch is None or epoch == self.epoch):
+            await self._error(code, message)
+            if not self.paused:
+                await self._send("state", status="listening")
+
+    async def _speech(self, request_id: UUID, generation: int, text: str, speech: Speech) -> None:
+        async with self.send_lock:
+            if self.paused or generation != self.generation:
+                return
+            self.playing = request_id
+            await self.socket.send_json({
+                "type": "speech", "request_id": str(request_id), "text": text, "mime_type": speech.mime_type,
+                "audio": b64encode(speech.audio).decode("ascii") if speech.audio else None,
+            })
+
+    async def _send(self, event: str, **fields) -> None:
+        async with self.send_lock:
+            await self.socket.send_json({"type": event, **fields})
+
+    async def _error(self, code: str, message: str) -> None:
+        await self._send("error", code=code, message=message)
+
+    async def _reject(self, code: str, message: str, close_code: int = 1008) -> None:
+        await self._error(code, message)
+        await self.socket.close(close_code)
+
+
+def _elapsed(started: float) -> float:
+    return round((perf_counter() - started) * 1000, 2)

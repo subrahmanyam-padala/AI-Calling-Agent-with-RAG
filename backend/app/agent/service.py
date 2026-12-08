@@ -28,13 +28,17 @@ class ConversationAgent:
     def __init__(self, tools: AgentTools, llm: StructuredLlm | None = None) -> None:
         self._graph = build_workflow(tools, llm)
 
-    def turn(self, db: Session, conversation_id: UUID, request: TurnRequest) -> TurnResponse:
+    def turn(
+        self, db: Session, conversation_id: UUID, request: TurnRequest, *, channel: str = "text"
+    ) -> TurnResponse:
         payload = request.model_dump(mode="json", exclude={"request_id"})
         digest = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
         with db.begin():
             _set_deadlines(db)
             conversation = _conversation(db, conversation_id, lock=True)
+            if conversation.channel != channel:
+                raise ApiError(404, "conversation_not_found", "Conversation not found for this channel.")
             existing = db.scalar(select(AgentTurn).where(
                 AgentTurn.conversation_id == conversation_id, AgentTurn.request_id == request.request_id,
             ))
@@ -82,10 +86,12 @@ def conversation_details(db: Session, conversation_id: UUID) -> ConversationDeta
     return _details(db, _conversation(db, conversation_id))
 
 
-def end_conversation(db: Session, conversation_id: UUID) -> ConversationDetails:
+def end_conversation(db: Session, conversation_id: UUID, *, channel: str = "text") -> ConversationDetails:
     with db.begin():
         _set_deadlines(db)
         conversation = _conversation(db, conversation_id, lock=True)
+        if conversation.channel != channel:
+            raise ApiError(404, "conversation_not_found", "Conversation not found for this channel.")
         if conversation.ended_at is None:
             memory = ConversationMemory.model_validate(conversation.agent_state)
             memory.clear_booking()

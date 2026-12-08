@@ -1,0 +1,283 @@
+export type VoiceConfig = {
+  consent_version: string
+  stt_provider: string
+  tts_provider: string
+  provider_profile: string
+  processors: string[]
+}
+
+export type Proposal = { id: string; property_name: string; unit_number: string; starts_at: string; ends_at: string }
+export type Citation = { filename: string; chunk_id: string; page: number | null }
+export type Line = { id: string; role: 'user' | 'assistant' | 'tool'; content: string; citations?: Citation[] }
+export type Timing = { transcription_ms: number | null; agent_ms: number; synthesis_ms: number | null; total_ms: number }
+export type Phase = 'idle' | 'connecting' | 'listening' | 'speech_detected' | 'transcribing' | 'working' | 'speaking' | 'paused' | 'reconnecting' | 'ending' | 'ended'
+
+type ServerEvent =
+  | { type: 'session'; conversation_id: string; resume_token: string; history: Line[]; pending_confirmation: Proposal | null; paused: boolean }
+  | { type: 'state'; status: Phase }
+  | { type: 'transcript'; request_id: string; text: string }
+  | { type: 'turn'; turn: { request_id: string; reply: string; citations: Citation[]; pending_confirmation: Proposal | null } }
+  | { type: 'speech'; request_id: string; text: string; mime_type: string | null; audio: string | null }
+  | { type: 'interrupted'; request_id: string }
+  | ({ type: 'latency'; request_id: string } & Timing)
+  | { type: 'error'; code: string; message: string }
+  | { type: 'ended'; summary: string }
+
+type CallCallbacks = {
+  phase: (state: Phase) => void
+  history: (lines: Line[]) => void
+  line: (line: Line) => void
+  proposal: (proposal: Proposal | null) => void
+  timing: (timing: Timing) => void
+  playback: (latency: number | null) => void
+  error: (message: string) => void
+  ended: (summary: string) => void
+}
+
+export class BrowserCall {
+  private connection?: WebSocket
+  private context?: AudioContext
+  private stream?: MediaStream
+  private worklet?: AudioWorkletNode
+  private player?: HTMLAudioElement
+  private playbackUrl?: string
+  private playbackId?: string
+  private resume?: { conversation_id: string; resume_token: string }
+  private retryTimer?: number
+  private reconnects = 0
+  private closed = false
+  private accepted = false
+  private paused = false
+  private ending = false
+
+  constructor(private config: VoiceConfig, private ui: CallCallbacks) {}
+
+  async start() {
+    this.ui.phase('connecting')
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error('Microphone access requires HTTPS or localhost.')
+      const context = new AudioContext({ sampleRate: 16000 })
+      this.context = context
+      await context.resume()
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      })
+      if (this.closed) {
+        stream.getTracks().forEach(track => track.stop())
+        return
+      }
+      this.stream = stream
+      this.enableMic(false)
+      if (context.sampleRate !== 16000) throw new Error('This browser could not open a 16 kHz audio stream.')
+      await context.audioWorklet.addModule('/pcm-worklet.js')
+      if (this.closed) return
+      this.worklet = new AudioWorkletNode(context, 'pcm-capture')
+      context.createMediaStreamSource(stream).connect(this.worklet).connect(context.destination)
+      this.worklet.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
+        const socket = this.connection
+        if (this.accepted && !this.paused && !this.ending && socket?.readyState === WebSocket.OPEN && socket.bufferedAmount < 32000) {
+          socket.send(data)
+        }
+      }
+      stream.getAudioTracks()[0]?.addEventListener('ended', () => {
+        if (!this.closed) {
+          this.setPaused(true)
+          this.ui.error('The microphone disconnected. End this call and start again after reconnecting it.')
+        }
+      })
+      window.speechSynthesis?.getVoices()
+      this.connect()
+    } catch (error) {
+      if (this.closed) return
+      const message = error instanceof DOMException && error.name === 'NotAllowedError'
+        ? 'Microphone permission was denied. Allow access in your browser, then start the call again.'
+        : error instanceof DOMException && error.name === 'NotFoundError'
+          ? 'No microphone was found. Connect one and start the call again.'
+          : error instanceof Error ? error.message : 'The microphone could not be opened.'
+      this.fail(message)
+    }
+  }
+
+  setPaused(paused: boolean) {
+    this.paused = paused
+    this.enableMic(!paused && this.accepted)
+    if (paused) this.stopPlayback()
+    this.send({ type: paused ? 'pause' : 'resume' })
+    this.ui.phase(paused ? 'paused' : 'listening')
+  }
+
+  confirm(confirmationId: string) {
+    this.send({ type: 'confirm_viewing', request_id: crypto.randomUUID(), confirmation_id: confirmationId })
+  }
+
+  end() {
+    this.ending = true
+    this.enableMic(false)
+    this.stopPlayback()
+    this.ui.phase('ending')
+    this.send({ type: 'end' })
+  }
+
+  close() {
+    this.closed = true
+    window.clearTimeout(this.retryTimer)
+    this.stopPlayback()
+    this.connection?.close()
+    this.stream?.getTracks().forEach(track => track.stop())
+    this.worklet?.disconnect()
+    if (this.context && this.context.state !== 'closed') void this.context.close().catch(() => undefined)
+  }
+
+  private connect() {
+    if (this.closed) return
+    const url = new URL('/api/v1/voice/ws', location.href)
+    url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
+    const socket = new WebSocket(url)
+    this.connection = socket
+    const handshake = window.setTimeout(() => { if (!this.accepted) socket.close() }, 12000)
+    socket.onopen = () => this.send({
+      type: 'start', consent: true, consent_version: this.config.consent_version,
+      provider_profile: this.config.provider_profile,
+      ...this.resume, paused: this.paused || this.ending,
+    })
+    socket.onmessage = ({ data }) => {
+      if (this.closed || socket !== this.connection) return
+      this.receive(JSON.parse(data) as ServerEvent)
+    }
+    socket.onclose = ({ code }) => {
+      window.clearTimeout(handshake)
+      if (this.closed || socket !== this.connection) return
+      this.accepted = false
+      this.enableMic(false)
+      this.stopPlayback()
+      if (code === 1008) {
+        this.close()
+        this.ui.phase('idle')
+        return
+      }
+      if (!this.resume || this.reconnects >= 4) {
+        this.fail(this.resume ? 'Reconnection failed. Start a new call when the service is available.' : 'Could not connect to the voice service.')
+        return
+      }
+      this.ui.phase('reconnecting')
+      this.retryTimer = window.setTimeout(() => this.connect(), 500 * 2 ** this.reconnects++)
+    }
+  }
+
+  private receive(event: ServerEvent) {
+    switch (event.type) {
+      case 'session':
+        this.accepted = true
+        this.reconnects = 0
+        this.resume = { conversation_id: event.conversation_id, resume_token: event.resume_token }
+        this.ui.history(event.history)
+        this.ui.proposal(event.pending_confirmation)
+        this.ui.error('')
+        if (this.ending) this.end()
+        else {
+          this.paused = event.paused
+          this.enableMic(!this.paused)
+          this.ui.phase(this.paused ? 'paused' : 'listening')
+        }
+        break
+      case 'state':
+        if (!this.ending && (!this.paused || event.status === 'paused')) this.ui.phase(event.status)
+        break
+      case 'transcript':
+        this.ui.line({ id: `${event.request_id}:user`, role: 'user', content: event.text })
+        this.ui.playback(null)
+        if (!this.ending && !this.paused) this.ui.phase('working')
+        break
+      case 'turn':
+        this.ui.line({ id: `${event.turn.request_id}:assistant`, role: 'assistant', content: event.turn.reply, citations: event.turn.citations })
+        this.ui.proposal(event.turn.pending_confirmation)
+        break
+      case 'speech':
+        if (!this.paused && !this.ending) this.play(event)
+        break
+      case 'interrupted':
+        if (this.playbackId === event.request_id) this.stopPlayback()
+        break
+      case 'latency':
+        this.ui.timing(event)
+        break
+      case 'error':
+        this.ui.error(event.message)
+        if (event.code === 'end_failed') {
+          this.ending = false
+          this.paused = true
+          this.ui.phase('paused')
+        }
+        break
+      case 'ended':
+        this.close()
+        this.ui.proposal(null)
+        this.ui.ended(event.summary)
+        this.ui.phase('ended')
+    }
+  }
+
+  private play(event: Extract<ServerEvent, {type: 'speech'}>) {
+    this.stopPlayback()
+    this.playbackId = event.request_id
+    this.ui.phase('speaking')
+    const startedAt = performance.now()
+    const started = () => {
+      if (this.playbackId === event.request_id) this.ui.playback(performance.now() - startedAt)
+    }
+    const done = (failed = false) => {
+      if (this.playbackId !== event.request_id) return
+      this.stopPlayback()
+      this.send({ type: 'playback_done', request_id: event.request_id })
+      if (!this.paused && !this.ending) this.ui.phase('listening')
+      if (failed) this.ui.error('Audio playback is unavailable. You can read the reply in the transcript.')
+    }
+    if (event.audio && event.mime_type) {
+      const samples = Uint8Array.from(atob(event.audio), char => char.charCodeAt(0))
+      this.playbackUrl = URL.createObjectURL(new Blob([samples], { type: event.mime_type }))
+      const player = new Audio(this.playbackUrl)
+      this.player = player
+      player.addEventListener('playing', started, { once: true })
+      player.onended = () => done()
+      player.onerror = () => done(true)
+      void player.play().catch(() => done(true))
+      return
+    }
+    const available = window.speechSynthesis?.getVoices().filter(voice => voice.localService) ?? []
+    const voice = available.find(item => item.lang.toLowerCase().startsWith('en')) ?? available[0]
+    if (!voice) {
+      done(true)
+      return
+    }
+    const phrase = new SpeechSynthesisUtterance(event.text)
+    phrase.voice = voice
+    phrase.onstart = started
+    phrase.onend = () => done()
+    phrase.onerror = () => done(true)
+    window.speechSynthesis.speak(phrase)
+  }
+
+  private stopPlayback() {
+    this.playbackId = undefined
+    this.player?.pause()
+    this.player = undefined
+    if (this.playbackUrl) URL.revokeObjectURL(this.playbackUrl)
+    this.playbackUrl = undefined
+    window.speechSynthesis?.cancel()
+  }
+
+  private enableMic(enabled: boolean) {
+    this.worklet?.port.postMessage('reset')
+    this.stream?.getAudioTracks().forEach(track => { track.enabled = enabled })
+  }
+
+  private send(message: object) {
+    if (this.connection?.readyState === WebSocket.OPEN) this.connection.send(JSON.stringify(message))
+  }
+
+  private fail(message: string) {
+    this.close()
+    this.ui.error(message)
+    this.ui.phase('idle')
+  }
+}

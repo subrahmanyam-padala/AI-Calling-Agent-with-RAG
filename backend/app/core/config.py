@@ -24,6 +24,15 @@ class Settings(BaseSettings):
     agent_knowledge_timeout_seconds: float = Field(default=15, gt=0, le=60)
     gemini_api_key: SecretStr | None = None
     gemini_model: str = Field(default="gemini-3.1-flash-lite", min_length=1)
+    voice_stt_provider: Literal["mock", "vosk", "deepgram"] = "mock"
+    voice_tts_provider: Literal["browser", "mock", "elevenlabs"] = "browser"
+    voice_allowed_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
+    voice_vosk_model: Path = Path(".model-cache/vosk-model-small-en-us-0.15")
+    deepgram_api_key: SecretStr | None = None
+    deepgram_model: str = "nova-3"
+    elevenlabs_api_key: SecretStr | None = None
+    elevenlabs_voice_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,80}$")
+    elevenlabs_model: str = "eleven_flash_v2_5"
 
     @model_validator(mode="after")
     def validate_rag_settings(self) -> "Settings":
@@ -31,6 +40,14 @@ class Settings(BaseSettings):
             raise ValueError("RAG_CHUNK_OVERLAP must be smaller than RAG_CHUNK_SIZE")
         if "gemini" in (self.rag_answer_provider, self.agent_router) and not self.gemini_api_key:
             raise ValueError("GEMINI_API_KEY is required when a Gemini provider is enabled")
+        return self
+
+    @model_validator(mode="after")
+    def validate_voice_settings(self) -> "Settings":
+        if self.voice_stt_provider == "deepgram" and not self.deepgram_api_key:
+            raise ValueError("DEEPGRAM_API_KEY is required for Deepgram")
+        if self.voice_tts_provider == "elevenlabs" and not (self.elevenlabs_api_key and self.elevenlabs_voice_id):
+            raise ValueError("ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID are required for ElevenLabs")
         return self
 
     @field_validator("database_url")

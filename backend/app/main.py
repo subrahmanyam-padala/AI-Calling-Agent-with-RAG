@@ -4,6 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, FastAPI
 from fastapi.exceptions import RequestValidationError
+from httpx2 import AsyncClient
 from psycopg.errors import UndefinedTable
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -26,11 +27,14 @@ from backend.app.core.errors import (
 )
 from backend.app.core.logging import configure_logging, log_request
 from backend.app.core.llm import GeminiLlm
-from backend.app.db.models import AgentTurn, KnowledgeChunk, Property
+from backend.app.db.models import AgentTurn, KnowledgeChunk, Property, VoiceSession
 from backend.app.db.session import DatabaseSession, make_engine
 from backend.app.knowledge.router import router as knowledge_router
 from backend.app.knowledge.service import make_knowledge_service
 from backend.app.properties.router import router as property_router
+from backend.app.voice.providers import speech_providers
+from backend.app.voice.router import provider_profile, router as voice_router
+from backend.app.voice.session import VoiceRuntime
 
 
 class HealthStatus(BaseModel):
@@ -44,6 +48,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         engine = make_engine(settings.database_url.get_secret_value())
+        app.state.settings = settings
         app.state.sessions = sessionmaker(engine, expire_on_commit=False)
         app.state.knowledge = make_knowledge_service(settings)
         tools = AgentTools(app.state.knowledge, engine, settings.agent_knowledge_timeout_seconds)
@@ -52,12 +57,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if settings.agent_router == "gemini" and settings.gemini_api_key:
                 llm = GeminiLlm(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
             app.state.agent = ConversationAgent(tools, llm)
-            yield
+            async with AsyncClient(timeout=8) as client:
+                stt, tts = speech_providers(settings, client)
+                app.state.voice = VoiceRuntime(app.state.sessions, app.state.agent, stt, tts,
+                                               provider_profile(settings), set())
+                yield
         finally:
             tools.close()
             engine.dispose()
 
-    app = FastAPI(title="AI Calling Agent Business API", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="AI Calling Agent Business API", version="0.4.0", lifespan=lifespan)
     app.middleware("http")(log_request)
     app.add_exception_handler(ApiError, handle_api_error)
     app.add_exception_handler(RequestValidationError, handle_validation_error)
@@ -74,6 +83,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             db.execute(select(Property.id).limit(1))
             db.execute(select(KnowledgeChunk.id).limit(1))
             db.execute(select(AgentTurn.id).limit(1))
+            db.execute(select(VoiceSession.conversation_id).limit(1))
         except ProgrammingError as exc:
             if isinstance(exc.orig, UndefinedTable):
                 raise ApiError(503, "database_not_migrated", "Apply the database migrations.") from exc
@@ -88,5 +98,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api.include_router(appointment_router)
     api.include_router(knowledge_router)
     api.include_router(agent_router)
+    api.include_router(voice_router)
     app.include_router(api)
     return app

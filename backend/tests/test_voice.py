@@ -1,0 +1,222 @@
+import asyncio
+import base64
+import json
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from struct import pack
+from uuid import UUID, uuid4
+
+import pytest
+from httpx2 import AsyncClient, MockTransport, Response
+from sqlalchemy import select
+from starlette.websockets import WebSocketDisconnect
+
+from backend.app.db.models import VoiceSession
+from backend.app.voice.audio import FRAME_BYTES, FRAME_SAMPLES, TurnDetector
+from backend.app.voice.protocol import CONSENT_VERSION
+from backend.app.voice.providers import DeepgramTranscriber, ElevenLabsSynthesizer, MockSynthesizer, SpeechError
+
+PATH = "/api/v1/voice/ws"
+ORIGIN = {"origin": "http://127.0.0.1:5173"}
+VOICED = pack("<h", 2400) * FRAME_SAMPLES
+QUIET = bytes(FRAME_BYTES)
+
+
+def start(socket, **details):
+    socket.send_json({"type": "start", "consent": True, "consent_version": CONSENT_VERSION,
+                      "provider_profile": "mock,browser,local,local", **details})
+    return socket.receive_json()
+
+
+def say(socket, voice_frames=12):
+    for frame in [VOICED] * voice_frames + [QUIET] * 30:
+        socket.send_bytes(frame)
+
+
+def next_event(socket, event_type):
+    for _ in range(15):
+        event = socket.receive_json()
+        if event["type"] == event_type:
+            return event
+        assert event["type"] != "error", event
+    raise AssertionError(f"No {event_type} event")
+
+
+def test_turn_detector_has_onset_short_noise_filter_and_end_silence():
+    vad = TurnDetector()
+    assert not vad.feed(QUIET).started
+    assert not vad.feed(VOICED).started
+    assert not vad.feed(VOICED).started
+    assert vad.feed(VOICED).started
+    for _ in range(29):
+        assert not vad.feed(QUIET).finished
+    rejected = vad.feed(QUIET)
+    assert rejected.finished and rejected.utterance is None
+    for _ in range(12):
+        vad.feed(VOICED)
+    for _ in range(30):
+        accepted = vad.feed(QUIET)
+    assert accepted.finished and accepted.utterance == VOICED * 12 + QUIET * 5
+
+
+def test_origin_and_consent_are_required(client, engine):
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect(PATH, headers={"origin": "http://elsewhere.test"}):
+        pass
+    with client.websocket_connect(PATH, headers=ORIGIN) as socket:
+        assert start(socket, consent=False)["code"] == "consent_required"
+    with client.websocket_connect(PATH, headers=ORIGIN) as socket:
+        assert start(socket, provider_profile="previous-profile")["code"] == "consent_changed"
+    with client.websocket_connect(PATH, headers=ORIGIN) as socket:
+        socket.send_bytes(VOICED)
+        assert socket.receive_json()["code"] == "consent_required"
+    with engine.connect() as db:
+        assert not db.scalars(select(VoiceSession)).all()
+
+
+def test_pcm_to_live_tool_to_audio_and_persisted_transcript(client, engine):
+    client.app.state.voice = replace(client.app.state.voice, synthesizer=MockSynthesizer())
+    with client.websocket_connect(PATH, headers=ORIGIN) as socket:
+        session = start(socket)
+        assert session["type"] == "session"
+        socket.send_bytes(b"invalid frame")
+        assert socket.receive_json()["code"] == "invalid_audio"
+        say(socket)
+        user = next_event(socket, "transcript")
+        assert user["text"] == "What is the rent at Cedar Court?"
+        result = next_event(socket, "turn")["turn"]
+        assert result["request_id"] == user["request_id"]
+        assert result["action"]["name"] == "get_pricing"
+        assert result["pricing"]["units"][0]["monthly_rent"] == "36500.00"
+        speech = next_event(socket, "speech")
+        assert base64.b64decode(speech["audio"]).startswith(b"RIFF")
+        latency = next_event(socket, "latency")
+        assert 0 <= latency["transcription_ms"] <= latency["total_ms"]
+        assert 0 <= latency["agent_ms"] <= latency["total_ms"]
+        assert latency["synthesis_ms"] >= 0
+        socket.send_json({"type": "playback_done", "request_id": speech["request_id"]})
+        socket.send_json({"type": "end"})
+        assert "pricing check" in next_event(socket, "ended")["summary"]
+
+    conversation_id = session["conversation_id"]
+    with engine.connect() as db:
+        consent = db.execute(select(VoiceSession.consent_version, VoiceSession.resume_hash).where(
+            VoiceSession.conversation_id == UUID(conversation_id)
+        )).one()
+        assert consent.consent_version == CONSENT_VERSION
+        assert len(consent.resume_hash) == 64 and consent.resume_hash != session["resume_token"]
+    messages = client.get(f"/api/v1/conversations/{conversation_id}/messages").json()
+    assert [message["role"] for message in messages] == ["user", "assistant"]
+
+
+def test_pause_drops_audio_and_speech_onset_interrupts_previous_playback(client):
+    with client.websocket_connect(PATH, headers=ORIGIN) as socket:
+        start(socket)
+        socket.send_json({"type": "pause"})
+        assert socket.receive_json()["status"] == "paused"
+        say(socket)
+        socket.send_json({"type": "resume"})
+        assert socket.receive_json()["status"] == "listening"
+        say(socket)
+        speech = next_event(socket, "speech")
+        next_event(socket, "latency")
+        for _ in range(3):
+            socket.send_bytes(VOICED)
+        assert next_event(socket, "interrupted")["request_id"] == speech["request_id"]
+        for _ in range(8):
+            socket.send_bytes(VOICED)
+        for _ in range(30):
+            socket.send_bytes(QUIET)
+        assert next_event(socket, "turn")["turn"]["number"] == 2
+
+
+def test_resume_restores_history_and_rejects_wrong_credentials(client):
+    with client.websocket_connect(PATH) as socket:
+        session = start(socket)
+        say(socket)
+        next_event(socket, "turn")
+    with client.websocket_connect(PATH) as socket:
+        denied = start(socket, conversation_id=session["conversation_id"], resume_token="x" * 43)
+        assert denied["code"] == "resume_denied"
+    credentials = {key: session[key] for key in ("conversation_id", "resume_token")}
+    with client.websocket_connect(PATH) as socket:
+        resumed = start(socket, **credentials, paused=True)
+        assert resumed["type"] == "session" and resumed["paused"]
+        assert len(resumed["history"]) == 2
+        socket.send_json({"type": "end"})
+        next_event(socket, "ended")
+    with client.websocket_connect(PATH) as socket:
+        assert start(socket, **credentials)["code"] == "call_ended"
+
+
+def test_recovers_from_transcription_and_synthesis_failures(client):
+    class FailFirst:
+        attempts = 0
+
+        async def transcribe(self, pcm):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise SpeechError("Test provider failure")
+            return "What is the rent at Cedar Court?"
+
+    class FailedSynthesis:
+        async def synthesize(self, text):
+            raise SpeechError("Test provider failure")
+
+    client.app.state.voice = replace(client.app.state.voice, transcriber=FailFirst(), synthesizer=FailedSynthesis())
+    with client.websocket_connect(PATH) as socket:
+        start(socket)
+        say(socket)
+        assert next_event(socket, "error")["code"] == "transcription_failed"
+        say(socket)
+        assert next_event(socket, "turn")["turn"]["action"]["name"] == "get_pricing"
+        assert next_event(socket, "error")["code"] == "synthesis_failed"
+        assert next_event(socket, "latency")["synthesis_ms"] is None
+
+
+def test_voice_booking_requires_explicit_confirmation_and_replays_same_receipt(client):
+    starts = (datetime.now(UTC) + timedelta(days=4)).replace(microsecond=0).isoformat()
+    phrases = iter([
+        f"Book a viewing for unit A-302 on {starts}; name: Voice Viewer; email: voice-viewer@example.com",
+        "Yes, book it",
+    ])
+
+    class ScriptedSpeech:
+        async def transcribe(self, pcm):
+            return next(phrases)
+
+    client.app.state.voice = replace(client.app.state.voice, transcriber=ScriptedSpeech())
+    with client.websocket_connect(PATH) as socket:
+        start(socket)
+        say(socket)
+        pending = next_event(socket, "turn")["turn"]
+        assert pending["appointment"] is None and pending["pending_confirmation"]
+        say(socket)
+        assert next_event(socket, "turn")["turn"]["appointment"] is None
+        event = {"type": "confirm_viewing", "request_id": str(uuid4()),
+                 "confirmation_id": pending["pending_confirmation"]["id"]}
+        socket.send_json(event)
+        confirmed = next_event(socket, "turn")["turn"]
+        assert confirmed["appointment"]["status"] == "confirmed"
+        socket.send_json(event)
+        assert next_event(socket, "turn")["turn"] == confirmed
+
+
+def test_cloud_speech_adapters_use_expected_transports():
+    async def run():
+        async def respond(request):
+            if request.url.host == "api.deepgram.com":
+                assert request.url.path == "/v1/listen"
+                assert request.headers["authorization"] == "Token test-key"
+                assert request.content.startswith(b"RIFF") and request.url.params["model"] == "nova-3"
+                return Response(200, json={"results": {"channels": [{"alternatives": [{"transcript": "hello"}]}]}})
+            assert request.url.path == "/v1/text-to-speech/example"
+            assert request.headers["xi-api-key"] == "test-key"
+            assert json.loads(request.content)["text"] == "hello"
+            return Response(200, content=b"fake-mp3")
+
+        async with AsyncClient(transport=MockTransport(respond)) as client:
+            assert await DeepgramTranscriber(client, "test-key", "nova-3").transcribe(VOICED) == "hello"
+            result = await ElevenLabsSynthesizer(client, "test-key", "example", "eleven_flash_v2_5").synthesize("hello")
+            assert (result.mime_type, result.audio) == ("audio/mpeg", b"fake-mp3")
+
+    asyncio.run(run())

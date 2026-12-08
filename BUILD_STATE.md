@@ -1,8 +1,47 @@
 # Build state
 
+## Module 4 · Browser voice agent
+
+Completed on December 8, 2026. Module 5 is awaiting `CONTINUE`.
+
+- The React and TypeScript console streams microphone audio through an AudioWorklet and WebSocket. It shows live transcripts, citations, call status, viewing confirmation, summaries, and timing. Start, pause, resume, and end controls manage capture and playback.
+- The server detects utterance boundaries and forwards transcripts to the same LangGraph agent used for text. A new voice onset interrupts playback. Explicit confirmation remains bound to the displayed viewing proposal.
+- The browser asks for consent before opening its microphone. PostgreSQL stores the consent version, provider profile, transcript, and a hash of the reconnect token. Raw audio stays in memory. An interrupted connection can restore recent messages and the active viewing proposal.
+- Speech adapters cover mock mode, offline Vosk transcription, optional Deepgram transcription, device-local browser speech, and optional ElevenLabs speech clips. The mock tone and local browser speech both exercise actual playback controls.
+
+### Verification commands
+
+| Command or check | Observed result |
+| --- | --- |
+| `docker compose --env-file .env.module2-verification -p calling-agent-module2-verify up -d --wait db` | Started the isolated PostgreSQL 18.7 and pgvector 0.8.7 verification database. |
+| `python -m pip install -r backend/requirements-voice-local.txt`, `python -m pip check`, and `npm.cmd install` | Installed Vosk and the React, TypeScript, Vite, and Playwright dependencies. The frontend dependency tree is recorded in the npm lockfile. |
+| `python -m alembic upgrade head` and `python -m alembic check` | Applied `0004_browser_voice`. Alembic found no pending model changes. |
+| `python -m pytest -p no:cacheprovider -q` | **85 passed in 63.57 seconds**. The eight Module 4 tests exercise consent, PCM turn detection, playback interruption, booking confirmation, reconnect, provider failures, and transport contracts. |
+| `npm.cmd run build` | TypeScript checking and the Vite production build succeeded. |
+| `npm.cmd run test:e2e` | Two tests passed with both speech providers mocked. Two passed with real Vosk recognition and a test audio clip. Two passed with Vosk and real device-local speech in headless Edge. The browser used a synthetic spoken microphone fixture for the Vosk runs. |
+
+### Observed timing samples
+
+These are individual local smoke-test turns. Neither mock timing nor cold model loading is a throughput or production benchmark.
+
+| Mode | Transcription | Agent | Server synthesis | Server total | Browser playback startup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mock recognition and test tone | 0.13 ms | 219.84 ms | 0.08 ms | 224.51 ms | 124 ms |
+| Cold Vosk and device-local speech | 2,821.39 ms | 121.35 ms | Device-side | 2,944.64 ms | 323 ms |
+
+The server total begins at the detected utterance boundary and excludes the roughly 600 ms silence used to detect it. Vosk loaded its model during the first transcription. Device-local speech generation is reflected in browser playback startup. In a slower cold run, the short microphone fixture looped during transcription and interrupted the pending reply. The offline verification fixture was padded with additional silence for playback testing.
+
+### Known limitations and next module
+
+- Deepgram and ElevenLabs request/response paths were tested using a mocked HTTP transport. Live provider verification remains pending.
+- The energy-based turn detector can be triggered by background noise. Browser resume state stays in the current tab. The active connection guard assumes a single local API process.
+- Module 5 adds management, access controls, retention, deployment, and portfolio evaluation.
+
+The recommended Module 4 commit message is `feat: add browser voice calling and speech providers`.
+
 ## Module 3 · Stateful text agent and tool calling
 
-Completed on December 7, 2026. Module 4 is awaiting `CONTINUE`.
+Completed on December 7, 2026.
 
 - A bounded LangGraph workflow classifies each text turn, validates tool arguments, and runs up to one tool. The local router works without a provider key. Optional Gemini routing uses structured output and falls back to local routing when the provider fails or conflicts with explicit live-data intent.
 - Seven tools cover knowledge search, property search, live availability, live pricing, viewing creation, appointment lookup, and human escalation. Business replies use stored results. The knowledge tool preserves source citations from Module 2.
@@ -24,7 +63,6 @@ Completed on December 7, 2026. Module 4 is awaiting `CONTINUE`.
 - The local router handles common English requests. Viewing times use ISO 8601 with a UTC offset or typed fields. The API currently runs locally with fictional data. Authentication and data retention are scheduled for Module 5.
 - The Gemini routing path was exercised with substitute provider responses, including a provider failure and contradictory intent. Live Gemini routing remains pending.
 - Escalation creates a durable support ticket linked to the conversation. Operator notifications and the support console are future integrations.
-- Module 4 adds browser audio, WebSocket streaming, replaceable speech providers, interruption, transcripts, consent for storage, and latency measurement.
 
 The recommended Module 3 commit message is `feat: add stateful real estate text agent`.
 

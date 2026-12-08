@@ -221,3 +221,18 @@ class SupportEscalation(Base):
     )
     status: Mapped[str] = mapped_column(sa.String(16), server_default="queued")
     created_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
+
+
+class VoiceSession(Base):
+    __tablename__ = "voice_sessions"
+    __table_args__ = (
+        sa.CheckConstraint("resume_hash ~ '^[0-9a-f]{64}$'", name="ck_voice_sessions_resume_hash"),
+    )
+
+    conversation_id: Mapped[UUID] = mapped_column(
+        sa.ForeignKey("conversations.id", ondelete="CASCADE"), primary_key=True
+    )
+    resume_hash: Mapped[str] = mapped_column(sa.String(64))
+    consent_version: Mapped[str] = mapped_column(sa.String(32))
+    provider_profile: Mapped[str] = mapped_column(sa.String(80))
+    consented_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())

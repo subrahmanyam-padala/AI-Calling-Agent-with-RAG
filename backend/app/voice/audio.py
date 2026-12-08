@@ -1,0 +1,66 @@
+from collections import deque
+from dataclasses import dataclass
+from io import BytesIO
+from math import sqrt
+from struct import unpack
+import wave
+
+SAMPLE_RATE = 16_000
+FRAME_MS = 20
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1_000
+FRAME_BYTES = FRAME_SAMPLES * 2
+
+
+@dataclass(frozen=True)
+class Detection:
+    started: bool = False
+    utterance: bytes | None = None
+    finished: bool = False
+
+
+class TurnDetector:
+    """Collect mono signed 16-bit little-endian PCM with short pre-roll and silence hangover."""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._recent: deque[bytes] = deque(maxlen=10)
+        self._active: list[bytes] = []
+        self._onset = 0
+        self._voiced = 0
+        self._silent = 0
+
+    def feed(self, frame: bytes) -> Detection:
+        if len(frame) != FRAME_BYTES:
+            raise ValueError("Use 20 ms PCM16 frames at 16 kHz")
+        samples = unpack(f"<{FRAME_SAMPLES}h", frame)
+        voiced = sqrt(sum(sample * sample for sample in samples) / FRAME_SAMPLES) >= 450
+        if not self._active:
+            self._recent.append(frame)
+            self._onset = self._onset + 1 if voiced else 0
+            if self._onset == 3:
+                self._active = list(self._recent)
+                self._voiced = self._onset
+                return Detection(started=True)
+            return Detection()
+
+        self._active.append(frame)
+        self._voiced += int(voiced)
+        self._silent = 0 if voiced else self._silent + 1
+        if self._silent < 30 and len(self._active) < 750:
+            return Detection()
+
+        # Keep a little trailing silence for the recognizer.
+        frames = self._active[:len(self._active) - max(0, self._silent - 5)]
+        utterance = b"".join(frames) if self._voiced >= 6 else None
+        self.reset()
+        return Detection(utterance=utterance, finished=True)
+
+
+def wav_bytes(pcm: bytes) -> bytes:
+    buffer = BytesIO()
+    with wave.open(buffer, "wb") as file:
+        file.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        file.writeframes(pcm)
+    return buffer.getvalue()
