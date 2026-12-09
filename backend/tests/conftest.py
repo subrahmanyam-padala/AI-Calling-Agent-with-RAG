@@ -84,7 +84,14 @@ def client(engine, migrated_url, sign_in, admin_password):
     with Session(engine) as session, session.begin():
         session.execute(text("TRUNCATE properties, customers CASCADE"))
         seed_catalog(session)
-    settings = Settings(database_url=SecretStr(migrated_url.render_as_string(hide_password=False)),
-                        admin_password=admin_password, admin_cookie_secure=False)
+    settings = Settings(
+        database_url=SecretStr(migrated_url.render_as_string(hide_password=False)),
+        admin_password=admin_password,
+        admin_cookie_secure=False,
+        voice_stt_provider="mock",
+        voice_tts_provider="browser",
+        agent_router="local",
+        rag_answer_provider="local",
+    )
     with TestClient(create_app(settings)) as client:
         yield sign_in(client)

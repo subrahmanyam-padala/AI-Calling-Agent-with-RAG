@@ -26,9 +26,15 @@ The labeled evaluation found the correct evidence at rank 1 and in the top 5 for
 ### Known limitations
 
 - Verification used a single local Compose instance, seeded data, and synthetic microphone input for browser automation. The live Gemini, Deepgram, and ElevenLabs accounts and an external HTTPS deployment remain to be verified.
-- The retrieval fixture covers a small English corpus. GitHub Actions will run after publication. The README includes the demo and the measured evaluation for the portfolio review.
+- The retrieval fixture covers a small English corpus. The README includes the demo and the measured evaluation for the portfolio review.
 
 The recommended Module 5 commit message is `feat: ship admin dashboard and deployment`.
+
+### GitHub Actions follow-up
+
+On December 9, 2026, the first hosted run reported 86 passing and six failing backend tests. The mock browser synthesizer setting was shared with the Python tests, changing the consent profile expected by their WebSocket fixture. The workflow now sets mock synthesis inside the browser step, and the Python fixture sets its own profile. [First GitHub Actions run](https://github.com/subrahmanyam-padala/AI-Calling-Agent-with-RAG/actions/runs/48008783314)
+
+All 92 backend tests passed locally in 34.53 seconds with the original `VOICE_TTS_PROVIDER=mock` override still enabled. Alembic found no pending schema changes. The three Playwright tests passed against the packaged stack with mock synthesis in 16.5 seconds. The hosted run for the correction is pending publication.
 
 ## Module 4 · Browser voice agent
 
