@@ -2,6 +2,7 @@ export type VoiceConfig = {
   consent_version: string
   stt_provider: string
   tts_provider: string
+  tts_language: string | null
   provider_profile: string
   enabled: boolean
   processors: string[]
@@ -226,12 +227,13 @@ export class BrowserCall {
     const started = () => {
       if (this.playbackId === event.request_id) this.ui.playback(performance.now() - startedAt)
     }
-    const done = (failed = false) => {
+    const unavailable = 'Audio playback is unavailable. You can read the reply in the transcript.'
+    const done = (error?: string) => {
       if (this.playbackId !== event.request_id) return
       this.stopPlayback()
       this.send({ type: 'playback_done', request_id: event.request_id })
       if (!this.paused && !this.ending) this.ui.phase('listening')
-      if (failed) this.ui.error('Audio playback is unavailable. You can read the reply in the transcript.')
+      if (error) this.ui.error(error)
     }
     if (event.audio && event.mime_type) {
       const samples = Uint8Array.from(atob(event.audio), char => char.charCodeAt(0))
@@ -240,21 +242,27 @@ export class BrowserCall {
       this.player = player
       player.addEventListener('playing', started, { once: true })
       player.onended = () => done()
-      player.onerror = () => done(true)
-      void player.play().catch(() => done(true))
+      player.onerror = () => done(unavailable)
+      void player.play().catch(() => done(unavailable))
       return
     }
     const available = window.speechSynthesis?.getVoices().filter(voice => voice.localService) ?? []
-    const voice = available.find(item => item.lang.toLowerCase().startsWith('en')) ?? available[0]
+    const language = this.config.tts_language?.toLowerCase()
+    const voice = language
+      ? available.find(item => item.lang.toLowerCase() === language)
+      : available.find(item => item.lang.toLowerCase().startsWith('en')) ?? available[0]
     if (!voice) {
-      done(true)
+      done(language
+        ? `Enable a local ${this.config.tts_language} speech voice in your device settings to hear replies. You can read the reply in the transcript.`
+        : unavailable)
       return
     }
     const phrase = new SpeechSynthesisUtterance(event.text)
     phrase.voice = voice
+    phrase.lang = voice.lang
     phrase.onstart = started
     phrase.onend = () => done()
-    phrase.onerror = () => done(true)
+    phrase.onerror = () => done(unavailable)
     window.speechSynthesis.speak(phrase)
   }
 

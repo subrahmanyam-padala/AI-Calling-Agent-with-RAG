@@ -163,6 +163,7 @@ For a native PostgreSQL install, make pgvector available on the server and use s
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | API key required when either provider is configured for Gemini, and optional model override. Defaults to `gemini-3.1-flash-lite`. |
 | `VOICE_STT_PROVIDER` | `mock` substitutes a fixed rent question, `vosk` transcribes offline, and `deepgram` sends each completed utterance to Deepgram. |
 | `VOICE_TTS_PROVIDER` | `browser` uses a local device voice, `mock` plays a short test tone, and `elevenlabs` requests synthesized MP3. Defaults to `browser`. |
+| `VOICE_TTS_LANGUAGE` | Optional locale for browser speech, such as `en-IN`. The browser uses an installed local voice for that locale. |
 | `VOICE_ALLOWED_ORIGINS` | Comma-separated WebSocket origins. Defaults to the localhost and 127.0.0.1 Vite origins on port 5173. |
 | `VOICE_VOSK_MODEL` | Path to the unpacked Vosk model. Defaults to `.model-cache/vosk-model-small-en-us-0.15`. |
 | `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL` | Deepgram API key and optional model override. Defaults to `nova-3`. |
@@ -276,6 +277,29 @@ The first socket message is `start` with `consent: true`, `consent_version`, and
 PostgreSQL stores consent, transcripts, replies, and summaries. The app keeps raw audio in memory while handling it. The console names any configured external processors before asking for consent. The reconnect token stays in the open tab's memory, so a full page reload starts a new call. The session guard is local to one API process.
 
 ### Real speech without provider credentials
+
+For Docker Compose, you can enable offline Indian English recognition and use a device-local Indian English voice for replies. After the [initial local setup](#local-setup-with-powershell-and-docker-desktop), run the following commands from the repository root.
+
+```powershell
+New-Item -ItemType Directory -Path '.model-cache' -Force | Out-Null
+Invoke-WebRequest 'https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip' -OutFile '.model-cache/vosk-model-small-en-in-0.4.zip'
+Expand-Archive '.model-cache/vosk-model-small-en-in-0.4.zip' -DestinationPath '.model-cache'
+docker compose cp '.model-cache/vosk-model-small-en-in-0.4' 'api:/app/.model-cache/'
+```
+
+Set these values in the project's `.env`, then apply them with `docker compose up --build -d --wait`.
+
+```dotenv
+INSTALL_VOSK=true
+VOICE_STT_PROVIDER=vosk
+VOICE_VOSK_MODEL=.model-cache/vosk-model-small-en-in-0.4
+VOICE_TTS_PROVIDER=browser
+VOICE_TTS_LANGUAGE=en-IN
+```
+
+Install an English (India) text-to-speech voice on your device if the browser asks for one. Windows offers Microsoft Heera and Ravi. The selected locale controls how replies sound, and the recognition model transcribes spoken English. [Vosk models](https://alphacephei.com/vosk/models) · [Windows voices](https://support.microsoft.com/en-gb/accessibility/windows/narrator/appendix-a-supported-languages-and-voices)
+
+#### Native development
 
 From the repository root, install Vosk and download the published English model once. Set the provider before starting Uvicorn. A local OS speech voice is required for browser synthesis. [Vosk models](https://alphacephei.com/vosk/models)
 

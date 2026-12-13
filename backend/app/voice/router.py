@@ -23,7 +23,8 @@ def config(request: Request) -> dict:
     if "gemini" in (settings.agent_router, settings.rag_answer_provider):
         processors.append("Gemini may receive transcripts and relevant excerpts to process requests.")
     return {"consent_version": CONSENT_VERSION, "stt_provider": settings.voice_stt_provider,
-            "tts_provider": settings.voice_tts_provider, "provider_profile": provider_profile(settings),
+            "tts_provider": settings.voice_tts_provider, "tts_language": settings.voice_tts_language,
+            "provider_profile": provider_profile(settings),
             "processors": processors, "enabled": settings.public_voice_enabled}
 
 

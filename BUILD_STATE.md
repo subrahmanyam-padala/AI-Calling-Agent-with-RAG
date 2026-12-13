@@ -36,6 +36,10 @@ On December 9, 2026, the first hosted run reported 86 passing and six failing ba
 
 All 92 backend tests passed locally in 34.53 seconds with the original `VOICE_TTS_PROVIDER=mock` override still enabled. Alembic found no pending schema changes. The three Playwright tests passed against the packaged stack with mock synthesis in 16.5 seconds. The hosted run for the correction is pending publication.
 
+### Indian English voice verification
+
+On December 13, 2026, the local Docker demo switched to real Vosk recognition with the Indian English model and device-local speech with `VOICE_TTS_LANGUAGE=en-IN`. Edge transcribed two synthetic questions about deposits and pets, displayed separate cited answers, and started playback using Microsoft Heera. The frontend production build and all 92 backend tests passed. The [README](README.md#real-speech-without-provider-credentials) has the Docker setup.
+
 ## Module 4 · Browser voice agent
 
 Completed on December 8, 2026.
