@@ -5,7 +5,7 @@ from math import pi, sin
 from pathlib import Path
 from struct import pack
 from threading import BoundedSemaphore, Lock
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from httpx2 import AsyncClient, HTTPError
 
@@ -19,6 +19,11 @@ class SpeechError(Exception):
 
 class Transcriber(Protocol):
     async def transcribe(self, pcm: bytes) -> str: ...
+
+
+@runtime_checkable
+class PreviewTranscriber(Protocol):
+    async def preview(self, pcm: bytes) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -58,41 +63,54 @@ class VoskTranscriber:
         self._model = None
         self._lock = Lock()
         self._slots = BoundedSemaphore(2)
+        self._preview_slot = BoundedSemaphore(1)
 
     async def transcribe(self, pcm: bytes) -> str:
         return await asyncio.to_thread(self._recognize, pcm)
 
-    def _recognize(self, pcm: bytes) -> str:
-        if not self._slots.acquire(blocking=False):
+    def prepare(self) -> None:
+        from vosk import Model
+
+        with self._lock:
+            if self._model is None:
+                self._model = Model(str(self._model_path))
+
+    async def preview(self, pcm: bytes) -> str:
+        return await asyncio.to_thread(self._recognize, pcm, partial=True)
+
+    def _recognize(self, pcm: bytes, *, partial: bool = False) -> str:
+        slots = self._preview_slot if partial else self._slots
+        if not slots.acquire(blocking=False):
             raise SpeechError("The local recognizer is busy")
         try:
-            from vosk import KaldiRecognizer, Model
+            from vosk import KaldiRecognizer
 
-            with self._lock:
-                if self._model is None:
-                    self._model = Model(str(self._model_path))
+            self.prepare()
             recognizer = KaldiRecognizer(self._model, SAMPLE_RATE)
             segments = []
             for offset in range(0, len(pcm), 8_000):
                 if recognizer.AcceptWaveform(pcm[offset:offset + 8_000]):
                     segments.append(json.loads(recognizer.Result())["text"])
-            segments.append(json.loads(recognizer.FinalResult())["text"])
+            if partial:
+                segments.append(json.loads(recognizer.PartialResult())["partial"])
+            else:
+                segments.append(json.loads(recognizer.FinalResult())["text"])
             return " ".join(segment for segment in segments if segment)
         except Exception as exc:
             raise SpeechError("The local recognizer could not transcribe the utterance") from exc
         finally:
-            self._slots.release()
+            slots.release()
 
 
 class DeepgramTranscriber:
-    def __init__(self, client: AsyncClient, key: str, model: str) -> None:
-        self._client, self._key, self._model = client, key, model
+    def __init__(self, client: AsyncClient, key: str, model: str, language: str = "en") -> None:
+        self._client, self._key, self._model, self._language = client, key, model, language
 
     async def transcribe(self, pcm: bytes) -> str:
         try:
             response = await self._client.post(
                 "https://api.deepgram.com/v1/listen",
-                params={"model": self._model, "language": "en", "smart_format": "true"},
+                params={"model": self._model, "language": self._language, "smart_format": "true"},
                 headers={"Authorization": f"Token {self._key}", "Content-Type": "audio/wav"},
                 content=wav_bytes(pcm),
             )
@@ -130,12 +148,15 @@ class ElevenLabsSynthesizer:
         return Speech("audio/mpeg", bytes(audio))
 
 
-def speech_providers(settings: Settings, client: AsyncClient) -> tuple[Transcriber, Synthesizer]:
-    stt: Transcriber = MockTranscriber()
-    if settings.voice_stt_provider == "vosk":
+def speech_providers(settings: Settings, client: AsyncClient) -> tuple[Transcriber | None, Synthesizer]:
+    stt: Transcriber | None = None
+    if settings.voice_stt_provider == "mock":
+        stt = MockTranscriber()
+    elif settings.voice_stt_provider == "vosk":
         stt = VoskTranscriber(settings.voice_vosk_model)
     elif settings.voice_stt_provider == "deepgram" and settings.deepgram_api_key:
-        stt = DeepgramTranscriber(client, settings.deepgram_api_key.get_secret_value(), settings.deepgram_model)
+        stt = DeepgramTranscriber(client, settings.deepgram_api_key.get_secret_value(), settings.deepgram_model,
+                                  settings.deepgram_language)
 
     tts: Synthesizer = BrowserSynthesizer()
     if settings.voice_tts_provider == "mock":

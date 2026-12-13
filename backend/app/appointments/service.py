@@ -1,14 +1,14 @@
 from uuid import UUID, uuid4
 
 from psycopg.errors import DeadlockDetected, ExclusionViolation
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from backend.app.appointments.schemas import AppointmentCreate, AppointmentDetails
 from backend.app.core.errors import ApiError
-from backend.app.db.models import Appointment, Availability, Customer, PropertyUnit
+from backend.app.db.models import Appointment, AppointmentStatus, Availability, Customer, PropertyUnit
 from backend.app.properties.service import is_available_at
 
 
@@ -81,3 +81,17 @@ def get_appointment(
     if appointment is None:
         raise ApiError(404, "appointment_not_found", "Appointment not found.")
     return AppointmentDetails.model_validate(appointment)
+
+
+def cancel_appointment(
+    session: Session, appointment_id: UUID, *, conversation_id: UUID | None = None
+) -> AppointmentDetails:
+    stmt = update(Appointment).where(Appointment.id == appointment_id)
+    if conversation_id is not None:
+        stmt = stmt.where(Appointment.conversation_id == conversation_id)
+    transaction = session.begin_nested() if session.in_transaction() else session.begin()
+    with transaction:
+        appointment = session.scalar(stmt.values(status=AppointmentStatus.CANCELLED).returning(Appointment))
+        if appointment is None:
+            raise ApiError(404, "appointment_not_found", "Appointment not found.")
+        return AppointmentDetails.model_validate(appointment)

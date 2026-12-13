@@ -1,12 +1,12 @@
 import json
 import re
 from dataclasses import dataclass
-from math import ceil, fsum, sqrt
+from math import ceil
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from backend.app.core.llm import StructuredLlm
-from backend.app.knowledge.embeddings import Embeddings
+from backend.app.knowledge.embeddings import Embeddings, cosine_similarity
 from backend.app.knowledge.schemas import SearchHit
 
 _ANSWER_PROMPT = (
@@ -21,11 +21,24 @@ _INSTRUCTION = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _HEADING = re.compile(r"^#{1,6}\s+.+$", re.MULTILINE)
-_BOUNDARY = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])|\n\n+")
+_BOUNDARY = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9])")
+_FEATURE_QUESTION = re.compile(r"\b(?:does|do)\b.+?\b(?:have|offer|provide)\s+(.+?)(?:\s+(?:onsite|on site|there)\b|[?.!]|$)", re.I)
+_ALIASES = [
+    (r"refundable (?:rental )?bond|upfront bond|rental bond|refundable deposit", "security deposit"),
+    (r"written (?:rent|rental) estimate|price estimate|written rent offer", "written rental quote"),
+    (r"stays? valid|remains? valid|still good|is good for|expires?|expiration", "valid"),
+    (r"keep (?:the )?noise down|noise restrictions|noise curfew", "quiet hours"),
+    (r"exercise room|workout room|workout space", "fitness studio"),
+    (r"call off|drop out of", "cancel"),
+    (r"prior warning|advance warning|ahead of time", "notice"),
+    (r"showings?|walkthroughs?|walk through", "viewing"),
+    (r"government id|identification card|photo identification", "photo id"),
+]
+_ALIAS_PATTERNS = [(re.compile(rf"\b(?:{pattern})\b", re.I), replacement) for pattern, replacement in _ALIASES]
 _STOP_WORDS = frozenset(
     "a an the of is are am as it at by be can could do does did for from had has have how i in its "
     "me my on or our should than that their there they this to up was were what when where which who "
-    "why will with would you your about please tell much many".split()
+    "why will with would you your about please tell much many big large get take need does want any".split()
 )
 
 
@@ -40,50 +53,75 @@ class EvidenceSelection(BaseModel):
     ids: list[StrictInt] = Field(max_length=3)
 
 
-def _terms(text: str) -> set[str]:
+def canonical_query(text: str) -> str:
+    for pattern, replacement in _ALIAS_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def search_terms(text: str) -> set[str]:
     return {
         token.removesuffix("s") if len(token) > 3 and not token.endswith("ss") else token
-        for token in re.findall(r"[^\W_]+", text.casefold())
+        for token in re.findall(r"[^\W_]+", canonical_query(text).casefold())
         if len(token) > 1 and token not in _STOP_WORDS
     }
 
 
-def _cosine(left: list[float], right: list[float]) -> float:
-    dot = fsum(a * b for a, b in zip(left, right, strict=True))
-    denominator = sqrt(fsum(a * a for a in left) * fsum(b * b for b in right))
-    return dot / denominator if denominator else 0.0
+def _excerpts(content: str):
+    for paragraph in re.split(r"\n\n+", content):
+        body = _HEADING.sub("", paragraph).strip()
+        if not body:
+            continue
+        start = 0
+        previous = None
+        for boundary in [*_BOUNDARY.finditer(body), None]:
+            end = boundary.start() if boundary else len(body)
+            if body[start:end].strip():
+                yield body[start:end].strip(), False
+                if previous is not None:
+                    yield body[previous:end].strip(), True
+            previous = start
+            if boundary:
+                start = boundary.end()
 
 
 def rank_evidence(
     question: str, vector: list[float], matches: list[SearchHit], embeddings: Embeddings, minimum: float
 ) -> list[Evidence]:
-    terms = _terms(question)
+    terms = search_terms(question)
     if not terms:
         return []
+    feature = _FEATURE_QUESTION.search(question)
+    required_feature = search_terms(feature[1]) if feature else set()
 
     # A nearby passage can mention the property without stating the requested fact.
     minimum_shared = ceil(0.60 * len(terms)) if len(terms) > 2 else 1
-    candidates = []
+    candidates: list[tuple[Evidence, float]] = []
     seen: set[str] = set()
     for hit in matches:
-        if hit.similarity < minimum or _INSTRUCTION.search(hit.content):
+        if hit.similarity < minimum - 0.06 or _INSTRUCTION.search(hit.content):
             continue
-        if len(terms & _terms(hit.content)) < minimum_shared:
+        if len(terms & search_terms(hit.content)) < minimum_shared:
             continue
-        for piece in _BOUNDARY.split(_HEADING.sub("", hit.content)):
-            excerpt = piece.strip()
-            if (excerpt and excerpt in hit.content and excerpt not in seen
-                    and len(terms & _terms(excerpt)) >= minimum_shared):
+        for excerpt, expanded in _excerpts(hit.content):
+            excerpt_terms = search_terms(excerpt)
+            shared = len(terms & excerpt_terms)
+            if excerpt in hit.content and excerpt not in seen and shared >= minimum_shared and required_feature <= excerpt_terms:
                 seen.add(excerpt)
-                candidates.append(Evidence(hit, excerpt))
+                candidates.append((Evidence(hit, excerpt), shared / len(terms) - (0.30 if expanded else 0)))
 
-    candidates = candidates[:24]
+    candidates.sort(key=lambda item: (item[0].source.similarity, item[1]), reverse=True)
+    candidates = candidates[:40]
     if not candidates:
         return []
-    vectors = embeddings.passages([item.excerpt for item in candidates])
-    scored = [(_cosine(vector, item_vector), evidence) for evidence, item_vector in zip(candidates, vectors, strict=True)]
+    vectors = embeddings.passages([item.excerpt for item, _ in candidates])
+    scored = []
+    for (evidence, overlap), item_vector in zip(candidates, vectors, strict=True):
+        similarity = cosine_similarity(vector, item_vector)
+        if similarity >= minimum:
+            scored.append((0.86 * similarity + 0.14 * overlap, evidence))
     scored.sort(key=lambda row: row[0], reverse=True)
-    return [evidence for score, evidence in scored if score >= minimum][:8]
+    return [evidence for _, evidence in scored[:8]]
 
 
 def select_evidence(question: str, candidates: list[Evidence], llm: StructuredLlm | None) -> list[Evidence]:

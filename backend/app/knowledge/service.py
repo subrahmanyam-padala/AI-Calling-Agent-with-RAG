@@ -2,7 +2,7 @@ from hashlib import sha256
 from math import isfinite
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -12,7 +12,7 @@ from backend.app.core.llm import GeminiLlm, LlmError, StructuredLlm
 from backend.app.db.models import KnowledgeChunk, KnowledgeDocument
 from backend.app.knowledge.documents import extract_sections, split_sections, upload_metadata
 from backend.app.knowledge.embeddings import EMBEDDING_DIMENSIONS, BgeEmbeddings, Embeddings
-from backend.app.knowledge.evidence import rank_evidence, select_evidence
+from backend.app.knowledge.evidence import canonical_query, rank_evidence, search_terms, select_evidence
 from backend.app.knowledge.schemas import Answer, Citation, IngestResult, SearchHit
 
 _FALLBACK = "I do not have enough information in the business documents to answer that."
@@ -65,14 +65,14 @@ class KnowledgeService:
             return _ingest_result(document, len(chunks), duplicate=False)
 
     def retrieve(self, session: Session, question: str, top_k: int) -> list[SearchHit]:
-        vector = self._embeddings.query(question)
+        vector = self._embeddings.query(canonical_query(question))
         _validate_vector(vector)
-        return self._search(session, vector, top_k)
+        return self._search(session, question, vector, top_k)
 
     def answer(self, session: Session, question: str) -> Answer:
-        vector = self._embeddings.query(question)
+        vector = self._embeddings.query(canonical_query(question))
         _validate_vector(vector)
-        matches = self._search(session, vector, 5)
+        matches = self._search(session, question, vector, 12)
         candidates = rank_evidence(question, vector, matches, self._embeddings, self._settings.rag_min_similarity)
         try:
             selected = select_evidence(question, candidates, self._llm)
@@ -91,30 +91,48 @@ class KnowledgeService:
         return Answer(status="answered", answer=" ".join(item.excerpt for item in citations), citations=citations)
 
     @staticmethod
-    def _search(session: Session, vector: list[float], top_k: int) -> list[SearchHit]:
+    def _search(session: Session, question: str, vector: list[float], top_k: int) -> list[SearchHit]:
         distance = KnowledgeChunk.embedding.cosine_distance(vector)
-        stmt = (
+        fields = (
             select(KnowledgeChunk.id, KnowledgeChunk.content, KnowledgeChunk.page,
                    KnowledgeDocument.id, KnowledgeDocument.filename, distance)
             .join(KnowledgeDocument, KnowledgeChunk.document_id == KnowledgeDocument.id)
-            .order_by(distance, KnowledgeDocument.id, KnowledgeChunk.ordinal)
-            .limit(top_k)
         )
+        nearest = (
+            fields
+            .order_by(distance, KnowledgeDocument.id, KnowledgeChunk.ordinal)
+            .limit(max(top_k, 12))
+        )
+        terms = sorted(search_terms(question))[:20]
         with session.begin():
-            return [
-                SearchHit(
-                    chunk_id=chunk_id, content=content, page=page, document_id=document_id, filename=filename,
-                    similarity=max(-1.0, min(1.0, 1.0 - value)),
+            semantic = session.execute(nearest).all()
+            lexical = []
+            if terms:
+                english = literal_column("'english'::regconfig")
+                tsvector = func.to_tsvector(english, KnowledgeChunk.content)
+                query = func.websearch_to_tsquery(english, " OR ".join(terms))
+                by_term = (
+                    fields.where(tsvector.bool_op("@@")(query))
+                    .order_by(func.ts_rank_cd(tsvector, query).desc(), distance, KnowledgeChunk.id)
+                    .limit(12)
                 )
-                for chunk_id, content, page, document_id, filename, value in session.execute(stmt)
-            ]
+                lexical = session.execute(by_term).all()
+        # A bounded lexical bonus breaks close semantic ties and keeps rare terms in the candidate pool.
+        bonuses = {row[0]: 0.03 / (1 + index / 4) for index, row in enumerate(lexical)}
+        pooled = {row[0]: row for row in [*semantic, *lexical]}
+        ranked = sorted(pooled.values(), key=lambda row: (row[5] - bonuses.get(row[0], 0), row[0]))
+        return [
+            SearchHit(chunk_id=chunk_id, content=content, page=page, document_id=document_id, filename=filename,
+                      similarity=max(-1.0, min(1.0, 1.0 - value)))
+            for chunk_id, content, page, document_id, filename, value in ranked[:top_k]
+        ]
 
 
-def make_knowledge_service(settings: Settings) -> KnowledgeService:
+def make_knowledge_service(settings: Settings, embeddings: Embeddings | None = None) -> KnowledgeService:
     llm = None
     if settings.rag_answer_provider == "gemini" and settings.gemini_api_key:
         llm = GeminiLlm(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
-    return KnowledgeService(settings, BgeEmbeddings(settings.rag_model_cache), llm)
+    return KnowledgeService(settings, embeddings or BgeEmbeddings(settings.rag_model_cache), llm)
 
 
 def _validate_vector(vector: list[float]) -> None:

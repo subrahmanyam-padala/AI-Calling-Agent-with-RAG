@@ -9,6 +9,8 @@ SAMPLE_RATE = 16_000
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1_000
 FRAME_BYTES = FRAME_SAMPLES * 2
+END_SILENCE_FRAMES = 40
+_PREVIEW_FRAMES = 50
 
 
 @dataclass(frozen=True)
@@ -16,12 +18,14 @@ class Detection:
     started: bool = False
     utterance: bytes | None = None
     finished: bool = False
+    preview: bytes | None = None
 
 
 class TurnDetector:
     """Collect mono signed 16-bit little-endian PCM with short pre-roll and silence hangover."""
 
     def __init__(self) -> None:
+        self._noise = 0.0
         self.reset()
 
     def reset(self) -> None:
@@ -30,13 +34,27 @@ class TurnDetector:
         self._onset = 0
         self._voiced = 0
         self._silent = 0
+        self._discarding = False
+
+    def discard_until_silence(self) -> None:
+        self.reset()
+        self._discarding = True
 
     def feed(self, frame: bytes) -> Detection:
         if len(frame) != FRAME_BYTES:
             raise ValueError("Use 20 ms PCM16 frames at 16 kHz")
         samples = unpack(f"<{FRAME_SAMPLES}h", frame)
-        voiced = sqrt(sum(sample * sample for sample in samples) / FRAME_SAMPLES) >= 450
+        level = sqrt(sum(sample * sample for sample in samples) / FRAME_SAMPLES)
+        voiced = level >= max(450 if not self._active else 350, self._noise * 2.8)
+        if self._discarding:
+            self._silent = 0 if voiced else self._silent + 1
+            if self._silent >= END_SILENCE_FRAMES:
+                self.reset()
+                return Detection(finished=True)
+            return Detection()
         if not self._active:
+            if not voiced:
+                self._noise = self._noise * 0.95 + level * 0.05
             self._recent.append(frame)
             self._onset = self._onset + 1 if voiced else 0
             if self._onset == 3:
@@ -48,8 +66,9 @@ class TurnDetector:
         self._active.append(frame)
         self._voiced += int(voiced)
         self._silent = 0 if voiced else self._silent + 1
-        if self._silent < 30 and len(self._active) < 750:
-            return Detection()
+        if self._silent < END_SILENCE_FRAMES and len(self._active) < 750:
+            preview = b"".join(self._active) if voiced and len(self._active) % _PREVIEW_FRAMES == 0 else None
+            return Detection(preview=preview)
 
         # Keep a little trailing silence for the recognizer.
         frames = self._active[:len(self._active) - max(0, self._silent - 5)]

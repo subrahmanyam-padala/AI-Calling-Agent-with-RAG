@@ -16,6 +16,7 @@ from starlette.exceptions import HTTPException
 from backend.app.admin.retention import retention_loop
 from backend.app.admin.router import router as admin_router
 from backend.app.agent.router import router as agent_router
+from backend.app.agent.routing import SemanticRouter
 from backend.app.agent.service import ConversationAgent
 from backend.app.agent.tools import AgentTools
 from backend.app.appointments.router import router as appointment_router
@@ -29,14 +30,15 @@ from backend.app.core.errors import (
     handle_http_error,
     handle_validation_error,
 )
-from backend.app.core.logging import configure_logging, log_request
+from backend.app.core.logging import configure_logging, log_request, logger
 from backend.app.core.llm import GeminiLlm
 from backend.app.db.models import AdminSession, AgentTurn, KnowledgeChunk, Property, VoiceSession, VoiceTiming
 from backend.app.db.session import DatabaseSession, make_engine
 from backend.app.knowledge.router import router as knowledge_router
+from backend.app.knowledge.embeddings import BgeEmbeddings
 from backend.app.knowledge.service import make_knowledge_service
 from backend.app.properties.router import router as property_router
-from backend.app.voice.providers import speech_providers
+from backend.app.voice.providers import VoskTranscriber, speech_providers
 from backend.app.voice.router import provider_profile, router as voice_router
 from backend.app.voice.session import VoiceRuntime
 
@@ -55,15 +57,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.rates = RateLimits()
         app.state.sessions = sessionmaker(engine, expire_on_commit=False)
-        app.state.knowledge = make_knowledge_service(settings)
+        embeddings = BgeEmbeddings(settings.rag_model_cache)
+        app.state.knowledge = make_knowledge_service(settings, embeddings)
         tools = AgentTools(app.state.knowledge, engine, settings.agent_knowledge_timeout_seconds)
         try:
             llm = None
             if settings.agent_router == "gemini" and settings.gemini_api_key:
                 llm = GeminiLlm(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
-            app.state.agent = ConversationAgent(tools, llm)
+            app.state.agent = ConversationAgent(tools, llm, SemanticRouter(embeddings))
             async with AsyncClient(timeout=8) as client:
                 stt, tts = speech_providers(settings, client)
+                app.state.voice_unavailable_reason = (
+                    "Speech recognition is disabled. Configure Vosk or Deepgram to start calls." if stt is None else None
+                )
+                if settings.public_voice_enabled and isinstance(stt, VoskTranscriber):
+                    try:
+                        await asyncio.to_thread(stt.prepare)
+                    except Exception as exc:
+                        logger.error("voice_recognizer_init_failed", extra={"fields": {"error_type": type(exc).__name__}})
+                        app.state.voice_unavailable_reason = "The offline speech recognizer could not load its model. Check the server configuration."
                 app.state.voice = VoiceRuntime(app.state.sessions, app.state.agent, stt, tts,
                                                provider_profile(settings), set(), app.state.rates)
                 retention = asyncio.create_task(retention_loop(

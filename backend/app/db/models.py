@@ -182,6 +182,7 @@ class KnowledgeChunk(Base):
         sa.UniqueConstraint("document_id", "ordinal", name="uq_knowledge_chunks_document_ordinal"),
         sa.CheckConstraint("ordinal >= 0 AND (page IS NULL OR page > 0)", name="ck_knowledge_chunks_position"),
         sa.CheckConstraint("length(content) > 0", name="ck_knowledge_chunks_content"),
+        sa.Index("ix_knowledge_chunks_text_search", sa.text("to_tsvector('english'::regconfig, content)"), postgresql_using="gin"),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

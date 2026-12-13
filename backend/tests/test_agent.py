@@ -88,6 +88,49 @@ def test_routes_static_and_live_questions_through_their_actual_tools(client, eng
     assert unclear["action"] is None and unclear["pricing"] is None
 
 
+def test_greeting_property_comparison_and_semantic_follow_up(client):
+    conversation = start(client)
+    greeting = turn(client, conversation, "Good morning!")
+    assert greeting["intent"] == "greeting" and greeting["action"] is None
+    first = turn(client, conversation, "Tell me about Cedar Court")
+    assert first["property_details"]["slug"] == "cedar-court"
+    available = turn(client, conversation, "Could I move into this apartment right away?")
+    assert available["action"]["name"] == "check_availability"
+    followup = turn(client, conversation, "What about Fernway Studios?")
+    assert followup["action"]["name"] == "check_availability"
+    assert followup["availability"]["property_id"] != available["availability"]["property_id"]
+    compared = turn(client, conversation, "Compare Cedar Court and Fernway Studios")
+    assert compared["action"]["name"] == "compare_properties"
+    assert {item["slug"] for item in compared["properties"]} == {"cedar-court", "fernway-studios"}
+    assert "26,000" in compared["reply"] and "28,500" in compared["reply"]
+    unclear = turn(client, conversation, "Compare Cedar Court with another property")
+    assert unclear["action"] is None and "two properties" in unclear["reply"]
+    outside = turn(client, conversation, "Can you solve an algebra problem?")
+    assert outside["intent"] == "out_of_domain" and outside["action"] is None
+
+
+def test_spoken_booking_and_cancellation_require_the_current_confirmation(client):
+    conversation = start(client)
+    draft = turn(client, conversation, "I'd like to book a viewing for unit A three oh two tomorrow at three pm. "
+                 "My name is Priya, my email is priya at example dot com.")
+    proposal = draft["pending_confirmation"]
+    assert proposal["unit_number"] == "A-302"
+    assert datetime.fromisoformat(proposal["starts_at"]).astimezone(UTC).strftime("%H:%M") == "09:30"
+    booking = turn(client, conversation, "Confirm", confirmation_id=proposal["id"])["appointment"]
+    assert booking["status"] == "confirmed"
+    forbidden = turn(client, start(client), "Cancel my appointment", appointment_id=booking["id"])
+    assert forbidden["pending_confirmation"] is None and forbidden["appointment"] is None
+    prepared = turn(client, conversation, "Cancel my appointment")
+    cancellation = prepared["pending_confirmation"]
+    assert cancellation["kind"] == "cancellation" and cancellation["appointment_id"] == booking["id"]
+    assert turn(client, conversation, "yes")["appointment"] is None
+    assert turn(client, conversation, "confirm", confirmation_id=proposal["id"])["appointment"] is None
+    cancelled = turn(client, conversation, "confirm", confirmation_id=cancellation["id"])
+    assert cancelled["action"]["name"] == "cancel_appointment"
+    assert cancelled["appointment"]["status"] == "cancelled"
+    assert cancelled["pending_confirmation"] is None
+
+
 def test_knowledge_answers_keep_source_citations(client, engine):
     with engine.begin() as connection:
         connection.execute(text("TRUNCATE knowledge_documents CASCADE"))

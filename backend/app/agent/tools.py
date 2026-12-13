@@ -4,7 +4,7 @@ from threading import BoundedSemaphore
 from time import perf_counter
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.agent.schemas import ConversationMemory, Intent, SupportDetails, ToolAction, TurnOutcome
 from backend.app.appointments.schemas import AppointmentCreate
-from backend.app.appointments.service import get_appointment, schedule_appointment
+from backend.app.appointments.service import cancel_appointment, get_appointment, schedule_appointment
 from backend.app.core.errors import ApiError
 from backend.app.core.logging import logger
 from backend.app.db.models import SupportEscalation
@@ -33,6 +33,18 @@ class AppointmentArguments(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     appointment_id: UUID
+
+
+class ComparisonArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    property_ids: tuple[UUID, UUID]
+
+    @model_validator(mode="after")
+    def distinct_properties(self) -> "ComparisonArguments":
+        if self.property_ids[0] == self.property_ids[1]:
+            raise ValueError("Choose two different properties")
+        return self
 
 
 @dataclass(frozen=True)
@@ -106,6 +118,17 @@ class AgentTools:
             case Intent.AVAILABILITY | Intent.PRICING:
                 args = PropertyArguments.model_validate(call.arguments)
                 return _property_outcome(db, call.name, args)
+            case Intent.PROPERTY:
+                args = PropertyArguments.model_validate(call.arguments)
+                details = PropertyDetails.model_validate(get_property(db, args.property_id))
+                amenities = f" Amenities include {', '.join(details.amenities)}." if details.amenities else ""
+                return TurnOutcome(
+                    reply=f"{details.name} is in {details.neighborhood}, {details.city}. {details.description}{amenities}",
+                    property_details=details,
+                )
+            case Intent.COMPARISON:
+                args = ComparisonArguments.model_validate(call.arguments)
+                return _compare_properties(db, args.property_ids)
             case Intent.SCHEDULE:
                 request = AppointmentCreate.model_validate(call.arguments)
                 booked = schedule_appointment(db, request, conversation_id=conversation_id)
@@ -120,6 +143,10 @@ class AgentTools:
                     reply=f"Viewing {booking.id} is {booking.status.value} for {booking.starts_at.isoformat()}.",
                     appointment=booking,
                 )
+            case Intent.CANCELLATION:
+                args = AppointmentArguments.model_validate(call.arguments)
+                booking = cancel_appointment(db, args.appointment_id, conversation_id=conversation_id)
+                return TurnOutcome(reply=f"Your viewing {booking.id} is cancelled.", appointment=booking)
             case Intent.ESCALATE:
                 ticket = db.scalar(select(SupportEscalation).where(SupportEscalation.conversation_id == conversation_id))
                 if ticket is None:
@@ -173,3 +200,19 @@ def _property_outcome(db: Session, intent: Intent, args: PropertyArguments) -> T
         statuses.append(f"Unit {unit.unit_number} is {status}." if unit.status else f"Availability is unknown for unit {unit.unit_number}.")
     reply = (f"Live availability at {property_.name}.\n" + "\n".join(statuses)) if statuses else f"No units are listed for {property_.name}."
     return TurnOutcome(reply=reply, availability=availability.model_copy(update={"units": units}))
+
+
+def _compare_properties(db: Session, property_ids: tuple[UUID, UUID]) -> TurnOutcome:
+    properties = [PropertyDetails.model_validate(get_property(db, property_id)) for property_id in property_ids]
+    lines = []
+    for item in properties:
+        live = get_availability(db, item.id)
+        currencies = sorted({unit.currency for unit in live.units})
+        prices = ", ".join(
+            f"{currency} {min(unit.monthly_rent for unit in live.units if unit.currency == currency):,.2f}"
+            for currency in currencies
+        )
+        counts = sum(unit.available_now for unit in live.units)
+        pricing = f"Listed monthly rent starts at {prices}." if prices else "No rents are listed."
+        lines.append(f"{item.name} in {item.neighborhood}, {item.city}. {pricing} {counts} units available now.")
+    return TurnOutcome(reply="\n".join(lines), properties=[PropertySummary.model_validate(item) for item in properties])

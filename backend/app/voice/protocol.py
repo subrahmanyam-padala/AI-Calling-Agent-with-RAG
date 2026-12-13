@@ -27,7 +27,7 @@ class Start(ClientEvent):
 
 
 class Control(ClientEvent):
-    type: Literal["pause", "resume", "end"]
+    type: Literal["pause", "resume", "end", "reset_audio"]
 
 
 class Confirm(ClientEvent):

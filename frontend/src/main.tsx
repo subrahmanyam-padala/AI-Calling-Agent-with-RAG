@@ -19,6 +19,7 @@ function App() {
   const [consent, setConsent] = useState(false)
   const [phase, setPhase] = useState<Phase>('idle')
   const [lines, setLines] = useState<Line[]>([])
+  const [preview, setPreview] = useState<{ text: string; requestId?: string } | null>(null)
   const [proposal, setProposal] = useState<Proposal | null>(null)
   const [timing, setTiming] = useState<Timing | null>(null)
   const [playback, setPlayback] = useState<number | null>(null)
@@ -37,12 +38,13 @@ function App() {
     return () => { controller.abort(); client.current?.close() }
   }, [])
 
-  useEffect(() => { bottom.current?.scrollIntoView({ block: 'nearest' }) }, [lines, proposal, summary])
+  useEffect(() => { bottom.current?.scrollIntoView({ block: 'nearest' }) }, [lines, preview, proposal, summary])
 
   function start() {
     if (!config || !consent) return
     client.current?.close()
     setLines([])
+    setPreview(null)
     setSummary('')
     setTiming(null)
     setPlayback(null)
@@ -53,6 +55,10 @@ function App() {
       phase: setPhase,
       history: setLines,
       line: line => setLines(previous => previous.some(item => item.id === line.id) ? previous : [...previous, line]),
+      preview: (text, requestId) => setPreview(previous => {
+        if (text) return { text, requestId }
+        return !requestId || previous?.requestId === requestId ? null : previous
+      }),
       proposal: value => { setProposal(value); setConfirming(false) },
       timing: setTiming,
       playback: setPlayback,
@@ -70,7 +76,8 @@ function App() {
     <main>
       <header className="topbar">
         <div className="brand"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>Real Estate Voice Agent</div>
-        <div className="voice-nav">{config && <span className="mode">{config.stt_provider === 'mock' ? 'Mock microphone mode' : `${config.stt_provider === 'vosk' ? 'Offline' : 'Deepgram'} transcription`}</span>}
+        <div className="voice-nav">{config && <span className="mode">{config.stt_provider === 'mock' ? 'Mock microphone mode' :
+          config.stt_provider === 'disabled' ? 'Voice disabled' : `${config.stt_provider === 'vosk' ? 'Offline' : 'Deepgram'} transcription`}</span>}
           <a href="/admin">Administrator</a></div>
       </header>
 
@@ -104,7 +111,7 @@ function App() {
               <button className="end" disabled={phase === 'ending' || phase === 'connecting'} onClick={() => client.current?.end()}>End call</button>
             </>}
           </div>
-          {config && !config.enabled && <p className="error" role="status">Browser calling is currently disabled.</p>}
+          {config && !config.enabled && <p className="error" role="status">{config.unavailable_reason ?? 'Browser calling is currently disabled.'}</p>}
           {error && <p className="error" role="alert">{error}</p>}
           <section className="timing" aria-label="Last reply latency">
             <h3>Last reply latency</h3>
@@ -121,7 +128,7 @@ function App() {
         <section className="transcript-panel" aria-labelledby="transcript-heading">
           <header><h2 id="transcript-heading">Transcript</h2><span>{lines.length} {lines.length === 1 ? 'message' : 'messages'}</span></header>
           <div className="transcript-content" role="log" aria-label="Live transcript" aria-live="polite">
-            {lines.length === 0 && <div className="empty"><span className="empty-mark" aria-hidden="true">···</span><p>Speech and replies will appear here once the call starts.</p></div>}
+            {lines.length === 0 && !preview && <div className="empty"><span className="empty-mark" aria-hidden="true">···</span><p>Speech and replies will appear here once the call starts.</p></div>}
             {lines.map(line => <article key={line.id} className={`message ${line.role}`}>
               <h3>{line.role === 'user' ? 'You' : 'Agent'}</h3>
               <p>{line.content}</p>
@@ -129,14 +136,17 @@ function App() {
                 {source.filename}{source.page ? ` · page ${source.page}` : ''}
               </span>)}
             </article>)}
+            {preview && <article className="message user" aria-live="off"><h3>You · draft transcript</h3><p>{preview.text}</p></article>}
             {proposal && <article className="proposal">
-              <h3>Confirm viewing</h3>
-              <p>{proposal.property_name} · Unit {proposal.unit_number}</p>
+              <h3>{proposal.kind === 'cancellation' ? 'Cancel viewing' : 'Confirm viewing'}</h3>
+              {proposal.kind === 'cancellation'
+                ? <p>Viewing reference {proposal.appointment_id}</p>
+                : <p>{proposal.property_name} · Unit {proposal.unit_number}</p>}
               <p><time dateTime={proposal.starts_at}>{new Date(proposal.starts_at).toLocaleString()}</time></p>
               <button className="secondary" disabled={!moving || confirming} onClick={() => {
                 setConfirming(true)
                 client.current?.confirm(proposal.id)
-              }}>Confirm appointment</button>
+              }}>{proposal.kind === 'cancellation' ? 'Confirm cancellation' : 'Confirm appointment'}</button>
             </article>}
             {summary && <article className="proposal"><h3>Call summary</h3><p>{summary}</p></article>}
             <div ref={bottom} />

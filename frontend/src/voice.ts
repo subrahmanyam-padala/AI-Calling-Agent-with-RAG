@@ -5,10 +5,13 @@ export type VoiceConfig = {
   tts_language: string | null
   provider_profile: string
   enabled: boolean
+  unavailable_reason: string | null
   processors: string[]
 }
 
-export type Proposal = { id: string; property_name: string; unit_number: string; starts_at: string; ends_at: string }
+export type Proposal =
+  | { kind?: never; id: string; property_name: string; unit_number: string; starts_at: string; ends_at: string }
+  | { kind: 'cancellation'; id: string; appointment_id: string; starts_at: string }
 export type Citation = { filename: string; chunk_id: string; page: number | null }
 export type Line = { id: string; role: 'user' | 'assistant' | 'tool'; content: string; citations?: Citation[] }
 export type Timing = { transcription_ms: number | null; agent_ms: number; synthesis_ms: number | null; total_ms: number }
@@ -18,6 +21,7 @@ type ServerEvent =
   | { type: 'session'; conversation_id: string; resume_token: string; history: Line[]; pending_confirmation: Proposal | null; paused: boolean }
   | { type: 'state'; status: Phase }
   | { type: 'transcript'; request_id: string; text: string }
+  | { type: 'transcript_partial'; request_id: string; text: string }
   | { type: 'turn'; turn: { request_id: string; reply: string; citations: Citation[]; pending_confirmation: Proposal | null } }
   | { type: 'speech'; request_id: string; text: string; mime_type: string | null; audio: string | null }
   | { type: 'interrupted'; request_id: string }
@@ -29,6 +33,7 @@ type CallCallbacks = {
   phase: (state: Phase) => void
   history: (lines: Line[]) => void
   line: (line: Line) => void
+  preview: (text: string, requestId?: string) => void
   proposal: (proposal: Proposal | null) => void
   timing: (timing: Timing) => void
   playback: (latency: number | null) => void
@@ -75,11 +80,22 @@ export class BrowserCall {
       if (this.closed) return
       this.worklet = new AudioWorkletNode(context, 'pcm-capture')
       context.createMediaStreamSource(stream).connect(this.worklet).connect(context.destination)
+      let audioInterrupted = false
       this.worklet.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
         const socket = this.connection
-        if (this.accepted && !this.paused && !this.ending && socket?.readyState === WebSocket.OPEN && socket.bufferedAmount < 32000) {
-          socket.send(data)
+        if (!this.accepted || this.paused || this.ending || socket?.readyState !== WebSocket.OPEN) {
+          audioInterrupted = false
+          return
         }
+        if (socket.bufferedAmount >= 32000) {
+          audioInterrupted = true
+          return
+        }
+        if (audioInterrupted) {
+          this.send({ type: 'reset_audio' })
+          audioInterrupted = false
+        }
+        socket.send(data)
       }
       stream.getAudioTracks()[0]?.addEventListener('ended', () => {
         if (!this.closed) {
@@ -103,7 +119,10 @@ export class BrowserCall {
   setPaused(paused: boolean) {
     this.paused = paused
     this.enableMic(!paused && this.accepted)
-    if (paused) this.stopPlayback()
+    if (paused) {
+      this.stopPlayback()
+      this.ui.preview('')
+    }
     this.send({ type: paused ? 'pause' : 'resume' })
     this.ui.phase(paused ? 'paused' : 'listening')
   }
@@ -150,6 +169,7 @@ export class BrowserCall {
       window.clearTimeout(handshake)
       if (this.closed || socket !== this.connection) return
       this.accepted = false
+      this.ui.preview('')
       this.enableMic(false)
       this.stopPlayback()
       if (code === 1008) {
@@ -183,9 +203,14 @@ export class BrowserCall {
         }
         break
       case 'state':
+        if (event.status === 'listening' || event.status === 'speech_detected') this.ui.preview('')
         if (!this.ending && (!this.paused || event.status === 'paused')) this.ui.phase(event.status)
         break
+      case 'transcript_partial':
+        if (!this.paused && !this.ending) this.ui.preview(event.text, event.request_id)
+        break
       case 'transcript':
+        this.ui.preview('', event.request_id)
         this.ui.line({ id: `${event.request_id}:user`, role: 'user', content: event.text })
         this.ui.playback(null)
         if (!this.ending && !this.paused) this.ui.phase('working')
@@ -204,6 +229,7 @@ export class BrowserCall {
         this.ui.timing(event)
         break
       case 'error':
+        this.ui.preview('')
         this.ui.error(event.message)
         if (event.code === 'end_failed') {
           this.ending = false
@@ -212,6 +238,7 @@ export class BrowserCall {
         }
         break
       case 'ended':
+        this.ui.preview('')
         this.close()
         this.ui.proposal(null)
         this.ui.ended(event.summary)

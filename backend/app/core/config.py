@@ -27,13 +27,14 @@ class Settings(BaseSettings):
     agent_knowledge_timeout_seconds: float = Field(default=15, gt=0, le=60)
     gemini_api_key: SecretStr | None = None
     gemini_model: str = Field(default="gemini-3.1-flash-lite", min_length=1)
-    voice_stt_provider: Literal["mock", "vosk", "deepgram"] = "mock"
+    voice_stt_provider: Literal["disabled", "mock", "vosk", "deepgram"] = "disabled"
     voice_tts_provider: Literal["browser", "mock", "elevenlabs"] = "browser"
     voice_tts_language: str | None = Field(default=None, pattern=r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8}){0,3}$")
     voice_allowed_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
     voice_vosk_model: Path = Path(".model-cache/vosk-model-small-en-us-0.15")
     deepgram_api_key: SecretStr | None = None
     deepgram_model: str = "nova-3"
+    deepgram_language: str = Field(default="en", pattern=r"^[a-z]{2,3}(?:-[A-Z]{2})?$")
     elevenlabs_api_key: SecretStr | None = None
     elevenlabs_voice_id: str = Field(default="", pattern=r"^[A-Za-z0-9_-]{0,80}$")
     elevenlabs_model: str = "eleven_flash_v2_5"

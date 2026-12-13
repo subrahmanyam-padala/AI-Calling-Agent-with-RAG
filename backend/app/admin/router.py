@@ -4,7 +4,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -14,6 +14,7 @@ from backend.app.admin.retention import purge
 from backend.app.admin.schemas import AvailabilityInput, Login, PropertyInput, UnitInput
 from backend.app.agent.schemas import ConversationDetails
 from backend.app.appointments.schemas import AppointmentDetails
+from backend.app.appointments.service import cancel_appointment as cancel_booking
 from backend.app.core.access import require_admin, sign_in, sign_out
 from backend.app.core.errors import ApiError, ErrorResponse
 from backend.app.db.models import (
@@ -140,12 +141,7 @@ def appointments(db: DatabaseSession, offset: Offset = 0, limit: Limit = 30,
 
 @protected.post("/appointments/{appointment_id}/cancel")
 def cancel_appointment(appointment_id: UUID, db: DatabaseSession) -> AppointmentDetails:
-    with db.begin():
-        appointment = db.scalar(update(Appointment).where(Appointment.id == appointment_id)
-                                .values(status=AppointmentStatus.CANCELLED).returning(Appointment))
-        if appointment is None:
-            raise ApiError(404, "appointment_not_found", "Appointment not found.")
-        return AppointmentDetails.model_validate(appointment)
+    return cancel_booking(db, appointment_id)
 
 
 @protected.get("/conversations")

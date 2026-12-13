@@ -15,12 +15,17 @@ class Intent(StrEnum):
     SEARCH = "search_properties"
     AVAILABILITY = "check_availability"
     PRICING = "get_pricing"
+    PROPERTY = "get_property"
+    COMPARISON = "compare_properties"
     SCHEDULE = "schedule_viewing"
     APPOINTMENT = "get_appointment"
+    CANCELLATION = "cancel_appointment"
     ESCALATE = "escalate"
     CONFIRM = "confirm"
     DECLINE = "decline"
     HELP = "help"
+    GREETING = "greeting"
+    OUT_OF_DOMAIN = "out_of_domain"
 
 
 class BookingFields(BaseModel):
@@ -61,6 +66,17 @@ class ViewingProposal(BaseModel):
     expires_at: AwareDatetime
 
 
+class CancellationProposal(BaseModel):
+    kind: Literal["cancellation"]
+    id: UUID
+    appointment_id: UUID
+    starts_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+PendingConfirmation = ViewingProposal | CancellationProposal
+
+
 class ConversationMemory(BaseModel):
     turns: int = 0
     property_id: UUID | None = None
@@ -68,7 +84,9 @@ class ConversationMemory(BaseModel):
     unit_id: UUID | None = None
     appointment_id: UUID | None = None
     draft: BookingFields | None = None
-    proposal: ViewingProposal | None = None
+    proposal: PendingConfirmation | None = None
+    last_intent: Intent | None = None
+    last_knowledge_question: str | None = Field(default=None, max_length=400)
 
     def clear_booking(self) -> None:
         self.draft = None
@@ -94,6 +112,7 @@ class TurnOutcome(BaseModel):
     reply: str
     citations: list[Citation] = Field(default_factory=list)
     properties: list[PropertySummary] | None = None
+    property_details: PropertyDetails | None = None
     pricing: PropertyDetails | None = None
     availability: PropertyAvailability | None = None
     appointment: AppointmentDetails | None = None
@@ -106,7 +125,7 @@ class TurnResponse(TurnOutcome):
     number: int
     intent: Intent
     action: ToolAction | None = None
-    pending_confirmation: ViewingProposal | None = None
+    pending_confirmation: PendingConfirmation | None = None
     routing_fallback: bool = False
 
 
@@ -118,7 +137,7 @@ class ConversationDetails(BaseModel):
     started_at: datetime
     ended_at: datetime | None
     summary: str | None
-    pending_confirmation: ViewingProposal | None = None
+    pending_confirmation: PendingConfirmation | None = None
     support: SupportDetails | None = None
 
 

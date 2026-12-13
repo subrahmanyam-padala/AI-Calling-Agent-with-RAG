@@ -7,9 +7,10 @@ from langgraph.errors import GraphRecursionError
 from sqlalchemy import case, func, select, text
 from sqlalchemy.orm import Session
 
+from backend.app.agent.routing import SemanticRouter
 from backend.app.agent.schemas import (
-    ConversationDetails, ConversationMemory, Intent, SupportDetails, ToolAction,
-    TranscriptMessage, TurnActivity, TurnOutcome, TurnRequest, TurnResponse, ViewingProposal,
+    ConversationDetails, ConversationMemory, Intent, PendingConfirmation, SupportDetails, ToolAction,
+    TranscriptMessage, TurnActivity, TurnOutcome, TurnRequest, TurnResponse,
 )
 from backend.app.agent.tools import AgentTools
 from backend.app.agent.workflow import TurnContext, build_workflow
@@ -21,12 +22,14 @@ _TOOL_LABELS = {
     Intent.KNOWLEDGE: ("knowledge answer", "knowledge answers"), Intent.SEARCH: ("property search", "property searches"),
     Intent.AVAILABILITY: ("availability check", "availability checks"), Intent.PRICING: ("pricing check", "pricing checks"),
     Intent.SCHEDULE: ("viewing confirmation", "viewing confirmations"), Intent.APPOINTMENT: ("appointment lookup", "appointment lookups"),
+    Intent.CANCELLATION: ("viewing cancellation", "viewing cancellations"), Intent.PROPERTY: ("property lookup", "property lookups"),
+    Intent.COMPARISON: ("property comparison", "property comparisons"),
 }
 
 
 class ConversationAgent:
-    def __init__(self, tools: AgentTools, llm: StructuredLlm | None = None) -> None:
-        self._graph = build_workflow(tools, llm)
+    def __init__(self, tools: AgentTools, llm: StructuredLlm | None = None, semantic: SemanticRouter | None = None) -> None:
+        self._graph = build_workflow(tools, llm, semantic)
 
     def turn(
         self, db: Session, conversation_id: UUID, request: TurnRequest, *, channel: str = "text"
@@ -62,6 +65,8 @@ class ConversationAgent:
             memory = result["memory"]
             memory.turns += 1
             outcome: TurnOutcome = result["outcome"]
+            if result["intent"] in {Intent.PRICING, Intent.AVAILABILITY, Intent.PROPERTY, Intent.KNOWLEDGE, Intent.APPOINTMENT}:
+                memory.last_intent = result["intent"]
             response = TurnResponse(
                 **outcome.model_dump(), conversation_id=conversation_id, request_id=request.request_id,
                 number=memory.turns, intent=result["intent"], action=result.get("action"),
@@ -152,7 +157,7 @@ def _details(db: Session, conversation: Conversation) -> ConversationDetails:
     })
 
 
-def _active_proposal(memory: ConversationMemory) -> ViewingProposal | None:
+def _active_proposal(memory: ConversationMemory) -> PendingConfirmation | None:
     if memory.proposal and memory.proposal.expires_at > datetime.now(UTC):
         return memory.proposal
     return None

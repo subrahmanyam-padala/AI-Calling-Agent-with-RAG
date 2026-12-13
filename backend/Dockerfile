@@ -10,6 +10,26 @@ RUN if [ "$INSTALL_VOSK" = "true" ]; then \
     else \
       pip install --no-cache-dir -r backend/requirements.txt; \
     fi
+RUN <<'SH'
+set -eu
+if [ "$INSTALL_VOSK" = "true" ]; then
+    python - <<'PY'
+from hashlib import sha256
+from io import BytesIO
+from urllib.request import urlopen
+from zipfile import ZipFile
+
+url = "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"
+digest = "20663dcac4d5cb783a579c54d98339344a688e4ec6e1b4a4b059fd1235454cc7"
+with urlopen(url, timeout=90) as response:
+    contents = response.read(50 * 1024 * 1024)
+if sha256(contents).hexdigest() != digest:
+    raise SystemExit("Unexpected Vosk model archive")
+with ZipFile(BytesIO(contents)) as model:
+    model.extractall("/opt/vosk")
+PY
+fi
+SH
 
 RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid app --create-home app \
     && mkdir -p /app/.model-cache && chown -R app:app /app

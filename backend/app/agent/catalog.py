@@ -18,12 +18,12 @@ class CatalogTarget:
     unit: PropertyUnit | None
 
 
-def _named_properties(db: Session, message: str) -> list[Property]:
+def named_properties(db: Session, message: str) -> list[Property]:
     words = f" {normalize_words(message)} "
     return list(db.scalars(select(Property).where(or_(
-        func.strpos(words, func.concat(" ", func.lower(Property.name), " ")) > 0,
+        func.strpos(words, func.concat(" ", func.regexp_replace(func.lower(Property.name), "[^[:alnum:]]+", " ", "g"), " ")) > 0,
         func.strpos(words, func.concat(" ", func.replace(func.lower(Property.slug), "-", " "), " ")) > 0,
-    )).limit(2)))
+    )).order_by(Property.name, Property.id).limit(3)))
 
 
 def resolve_target(db: Session, request: TurnRequest, memory: ConversationMemory) -> CatalogTarget:
@@ -32,7 +32,7 @@ def resolve_target(db: Session, request: TurnRequest, memory: ConversationMemory
         if property_ is None:
             raise ApiError(404, "property_not_found", "I could not find that property.")
     else:
-        matches = _named_properties(db, request.message)
+        matches = named_properties(db, request.message)
         if len(matches) > 1:
             raise ApiError(422, "ambiguous_property", "Please choose one property for this request.")
         property_ = matches[0] if matches else None
@@ -55,7 +55,7 @@ def resolve_target(db: Session, request: TurnRequest, memory: ConversationMemory
     if property_:
         return CatalogTarget(property_, None)
     # Only use a remembered target when the customer is asking a follow-up, without a new named location.
-    new_target = re.search(r"\b(?:at|in|for)\s+(?!(?:it|this|that|there|me|the same)\b)\w", request.message, re.I)
+    new_target = re.search(r"\b(?:at|in|for|about)\s+(?!(?:it|this|that|there|me|the same)\b)\w", request.message, re.I)
     if memory.property_id and not new_target:
         return CatalogTarget(db.get(Property, memory.property_id), db.get(PropertyUnit, memory.unit_id) if memory.unit_id else None)
     return CatalogTarget(None, None)

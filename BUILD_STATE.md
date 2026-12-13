@@ -1,5 +1,13 @@
 # Build state
 
+## Voice, routing, and retrieval update · December 13, 2026
+
+- Reproduced the fixed Cedar Court transcript with two different input WAVs. Both returned the same sentence at the mock transcriber, before intent classification. Docker Compose now builds and loads the offline Indian English model by default. Mock mode requires an explicit setting, and model initialization failures disable calls with a reason while the API remains available.
+- Vosk draft transcripts appear separately from finalized turns. Only finalized speech goes to the agent. The detector allows an 800 ms pause and discards audio cut short by browser backpressure. The running demo uses Microsoft Heera for replies in Edge.
+- Local routing combines explicit rules with embedded intent examples. It supports property details and comparisons, follow-ups, live inventory, and conversation-scoped viewing cancellations with a separate confirmation. Gemini continues to use the structured route contract.
+- Migration `0006_knowledge_text_search` adds the full-text GIN index for existing and future chunks. Retrieval combines lexical and vector candidates, normalizes common paraphrases, and reranks verbatim excerpts. The evaluation found relevant evidence at rank 1 for 12/12 supported questions, answered all four paraphrases correctly, and declined 7/7 unsupported questions. All 12 answers had verifiable citations.
+- Locally verified 97 backend tests, three Playwright tests using a synthetic Indian English microphone fixture, the frontend production build, and the migration schema. Two additional real Vosk browser checks produced distinct cited answers for deposits and pets and confirmed `en-IN` playback. GitHub Actions now uses `ubuntu-24.04` for the pinned Playwright version. The hosted result for this update is pending publication.
+
 ## Module 5 · Dashboard, evaluation, and deployment
 
 Completed on December 8, 2026.

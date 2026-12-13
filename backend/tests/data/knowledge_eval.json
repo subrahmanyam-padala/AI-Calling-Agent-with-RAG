@@ -48,12 +48,40 @@
     "terms": ["24 hours"]
   },
   {
+    "id": "paraphrase-deposit",
+    "question": "How big is the refundable rental bond?",
+    "source": "pricing-rules.md",
+    "terms": ["one month", "base rent"]
+  },
+  {
+    "id": "paraphrase-quote",
+    "question": "When does a written rent estimate expire?",
+    "source": "pricing-rules.md",
+    "terms": ["seven calendar days"]
+  },
+  {
+    "id": "paraphrase-viewing-cancellation",
+    "question": "How much advance warning do I need to call off a showing?",
+    "source": "viewing-faq.txt",
+    "terms": ["24 hours"]
+  },
+  {
+    "id": "paraphrase-fitness",
+    "question": "When can I use the workout room at Cedar Court?",
+    "source": "property-amenities.md",
+    "terms": ["6 a.m.", "10 p.m."]
+  },
+  {
     "id": "live-availability",
     "question": "Is unit B-504 vacant and available for immediate move-in today?"
   },
   {
     "id": "unlisted-amenity",
     "question": "Does Cedar Court have a heated swimming pool?"
+  },
+  {
+    "id": "unlisted-amenity-short",
+    "question": "Does Cedar Court have a sauna?"
   },
   {
     "id": "outside-domain",

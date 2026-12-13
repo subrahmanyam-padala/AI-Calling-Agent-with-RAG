@@ -18,7 +18,7 @@ from backend.app.core.logging import logger
 from backend.app.db.models import VoiceTiming
 from backend.app.voice.audio import TurnDetector
 from backend.app.voice.protocol import CONSENT_VERSION, CONTROLS, Confirm, PlaybackDone, Start
-from backend.app.voice.providers import Speech, SpeechError, Synthesizer, Transcriber
+from backend.app.voice.providers import PreviewTranscriber, Speech, SpeechError, Synthesizer, Transcriber
 from backend.app.voice.storage import CallSnapshot, ConnectedCall, call_snapshot, connect_call
 
 SPEECH_TIMEOUT = 12
@@ -28,7 +28,7 @@ SPEECH_TIMEOUT = 12
 class VoiceRuntime:
     sessions: sessionmaker[Session]
     agent: ConversationAgent
-    transcriber: Transcriber
+    transcriber: Transcriber | None
     synthesizer: Synthesizer
     profile: str
     active: set[UUID]
@@ -37,6 +37,7 @@ class VoiceRuntime:
 
 @dataclass(frozen=True)
 class AudioJob:
+    request_id: UUID
     pcm: bytes
     generation: int
     epoch: int
@@ -56,6 +57,9 @@ class VoiceSocket:
         self.generation = 0
         self.playing: UUID | None = None
         self.active_turn: asyncio.Task | None = None
+        self.preview_task: asyncio.Task | None = None
+        self.utterance_id: UUID | None = None
+        self.preview_text = ""
         self.call: ConnectedCall
 
     async def run(self) -> None:
@@ -97,6 +101,7 @@ class VoiceSocket:
             await self._reject(exc.code, str(exc))
         finally:
             try:
+                self._stop_preview()
                 if worker is not None:
                     worker.cancel()
                     with suppress(asyncio.CancelledError, WebSocketDisconnect, OSError):
@@ -148,6 +153,10 @@ class VoiceSocket:
             elif control.type == "pause":
                 await self._pause()
                 await self._send("state", status="paused")
+            elif control.type == "reset_audio":
+                self._reset_audio()
+                self.detector.discard_until_silence()
+                await self._error("audio_interrupted", "Some microphone audio was lost. Pause briefly, then repeat your question.")
             else:
                 self.paused = False
                 await self._send("state", status="listening")
@@ -159,12 +168,45 @@ class VoiceSocket:
             await self._error("invalid_audio", "Send 20 ms frames of 16 kHz mono PCM16 audio.")
             return
         if detection.started:
+            self.utterance_id = uuid4()
+            self.preview_text = ""
             await self._interrupt()
             await self._send("state", status="speech_detected")
-        if detection.utterance:
-            await self._enqueue(AudioJob(detection.utterance, self.generation, self.epoch, perf_counter()))
-        elif detection.finished:
-            await self._send("state", status="listening")
+        if detection.finished:
+            request_id, self.utterance_id = self.utterance_id, None
+            self._stop_preview()
+            if detection.utterance and request_id:
+                await self._enqueue(AudioJob(request_id, detection.utterance, self.generation, self.epoch, perf_counter()))
+            else:
+                await self._send("state", status="listening")
+        elif (detection.preview and self.utterance_id and self.preview_task is None
+              and isinstance(self.runtime.transcriber, PreviewTranscriber)):
+            self.preview_task = asyncio.create_task(
+                self._preview(self.runtime.transcriber, detection.preview, self.utterance_id)
+            )
+
+    async def _preview(self, transcriber: PreviewTranscriber, pcm: bytes, request_id: UUID) -> None:
+        try:
+            text = " ".join((await transcriber.preview(pcm)).split())[:1000]
+            async with self.send_lock:
+                if text and text != self.preview_text and self.utterance_id == request_id and not self.paused:
+                    self.preview_text = text
+                    await self.socket.send_json({"type": "transcript_partial", "request_id": str(request_id), "text": text})
+        except (SpeechError, WebSocketDisconnect, OSError):
+            return
+        finally:
+            if self.preview_task is asyncio.current_task():
+                self.preview_task = None
+
+    def _stop_preview(self) -> None:
+        if self.preview_task is not None:
+            self.preview_task.cancel()
+            self.preview_task = None
+
+    def _reset_audio(self) -> None:
+        self.utterance_id = None
+        self.detector.reset()
+        self._stop_preview()
 
     async def _enqueue(self, job: AudioJob | Confirm) -> None:
         if self.runtime.rates.consume(str(self.call.id), "voice_turn", 40):
@@ -178,7 +220,7 @@ class VoiceSocket:
     async def _pause(self) -> None:
         self.paused = True
         self.epoch += 1
-        self.detector.reset()
+        self._reset_audio()
         while not self.jobs.empty():
             self.jobs.get_nowait()
         await self._interrupt()
@@ -200,14 +242,16 @@ class VoiceSocket:
         if isinstance(job, AudioJob):
             endpoint_at = job.endpoint_at
             generation = job.generation
-            request_id = uuid4()
+            request_id = job.request_id
             await self._send("state", status="transcribing")
             started = perf_counter()
             try:
+                if self.runtime.transcriber is None:
+                    raise SpeechError("Speech recognition is disabled")
                 message = await asyncio.wait_for(self.runtime.transcriber.transcribe(job.pcm), timeout=SPEECH_TIMEOUT)
                 message = " ".join(message.split()).strip()
             except (SpeechError, TimeoutError, AttributeError, TypeError):
-                await self._failed_stage("transcription_failed", "Speech recognition is unavailable. Please try again.", job.epoch)
+                await self._failed_stage("transcription_failed", "Speech recognition could not process that audio. Please try again.", job.epoch)
                 return
             if job.epoch != self.epoch:
                 return

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from math import fsum, sqrt
 from pathlib import Path
 from threading import Lock
 from typing import Protocol
@@ -9,6 +10,12 @@ from backend.app.core.errors import ApiError
 
 BGE_MODEL = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIMENSIONS = 384
+
+
+def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
+    dot = fsum(a * b for a, b in zip(left, right, strict=True))
+    denominator = sqrt(fsum(a * a for a in left) * fsum(b * b for b in right))
+    return dot / denominator if denominator else 0.0
 
 
 class Embeddings(Protocol):

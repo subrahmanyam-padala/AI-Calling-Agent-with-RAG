@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +58,7 @@ jobs:
           npx playwright install --with-deps chromium
       - name: Run browser integration tests
         env:
+          VOICE_STT_PROVIDER: mock
           VOICE_TTS_PROVIDER: mock
         run: |
           python -m backend.app.db.seed

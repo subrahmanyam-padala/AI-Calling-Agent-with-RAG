@@ -112,7 +112,7 @@ docker compose exec -T api python -m backend.app.db.seed
 docker compose exec -T api python -m backend.app.knowledge.seed
 ```
 
-Open `http://127.0.0.1:8080` for calling and `http://127.0.0.1:8080/admin` for management. Sign in with the password from your local `.env`. The first knowledge seed downloads the public BGE model into the persistent model cache. The other containers wait for Alembic to finish and for the API to become healthy. Stop the local stack with `docker compose stop`.
+Open `http://127.0.0.1:8080` for calling and `http://127.0.0.1:8080/admin` for management. Sign in with the password from your local `.env`. Docker builds with the offline Indian English Vosk model. The first knowledge seed downloads the public BGE embedding model into the persistent model cache. The other containers wait for Alembic to finish and for the API to become healthy. Stop the local stack with `docker compose stop`.
 
 ### Native development and tests
 
@@ -161,11 +161,12 @@ For a native PostgreSQL install, make pgvector available on the server and use s
 | `AGENT_ROUTER` | `local` uses deterministic English routing. Set it to `gemini` to enable the Gemini intent classifier with local recovery. |
 | `AGENT_KNOWLEDGE_TIMEOUT_SECONDS` | Maximum time the text turn waits for its knowledge tool. Defaults to `15` seconds. |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | API key required when either provider is configured for Gemini, and optional model override. Defaults to `gemini-3.1-flash-lite`. |
-| `VOICE_STT_PROVIDER` | `mock` substitutes a fixed rent question, `vosk` transcribes offline, and `deepgram` sends each completed utterance to Deepgram. |
+| `VOICE_STT_PROVIDER` | Docker Compose defaults to `vosk`. A native API defaults to `disabled` until you select a provider. Set `mock` explicitly for an automated test or a labelled demo with a fixed rent question. `deepgram` sends each completed utterance to Deepgram. |
 | `VOICE_TTS_PROVIDER` | `browser` uses a local device voice, `mock` plays a short test tone, and `elevenlabs` requests synthesized MP3. Defaults to `browser`. |
 | `VOICE_TTS_LANGUAGE` | Optional locale for browser speech, such as `en-IN`. The browser uses an installed local voice for that locale. |
 | `VOICE_ALLOWED_ORIGINS` | Comma-separated WebSocket origins. Defaults to the localhost and 127.0.0.1 Vite origins on port 5173. |
-| `VOICE_VOSK_MODEL` | Path to the unpacked Vosk model. Defaults to `.model-cache/vosk-model-small-en-us-0.15`. |
+| `VOICE_VOSK_MODEL` | Path to a custom Vosk model. Docker ships the Indian English model under `/opt/vosk`. Native Vosk defaults to `.model-cache/vosk-model-small-en-us-0.15`. |
+| `DEEPGRAM_LANGUAGE` | Transcription locale for Deepgram. Defaults to `en`. Nova-3 also supports `en-IN`. |
 | `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL` | Deepgram API key and optional model override. Defaults to `nova-3`. |
 | `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `ELEVENLABS_MODEL` | ElevenLabs API key, voice ID, and optional model override. Defaults to `eleven_flash_v2_5`. |
 | `ADMIN_PASSWORD`, `ADMIN_COOKIE_SECURE` | Administrator credential and optional HTTPS-only cookie flag. Use a generated password. Set the cookie flag to `true` behind HTTPS. |
@@ -185,7 +186,7 @@ When running the API directly, open Swagger at `http://127.0.0.1:8000/docs` or f
 | `POST /api/v1/appointments` | Send `unit_id`, `customer` with `name` and `email`, and timezone-aware `starts_at` and `ends_at`. A viewing must start in the future and last 15–120 minutes. Success returns `201` and a `Location` header. An overlap or unavailable unit returns `409`. |
 | `GET /api/v1/appointments/{appointment_id}` | Retrieve the appointment time, unit, and status by its UUID. |
 | `POST /api/v1/knowledge/documents` | Upload `file` as multipart PDF, UTF-8 TXT, or UTF-8 Markdown (`.md`). A new document returns `201`. The same bytes return `200` with the existing document ID and `duplicate: true`. |
-| `POST /api/v1/knowledge/retrieve` | Send `question` and optionally `top_k` (default `5`, maximum `20`). Returns chunks ranked by exact cosine similarity with filename, PDF page, and chunk ID. |
+| `POST /api/v1/knowledge/retrieve` | Send `question` and optionally `top_k` (default `5`, maximum `20`). Returns hybrid-ranked chunks with cosine similarity, filename, PDF page, and chunk ID. |
 | `POST /api/v1/knowledge/answer` | Send `question`. Returns an extractive answer and citations, or `insufficient_evidence` with an empty citation list. |
 | `POST /api/v1/conversations` | Open a text conversation and get its UUID. |
 | `POST /api/v1/conversations/{conversation_id}/turns` | Send `request_id` as a client-generated UUID and a `message`. Returns the selected intent, reply, and structured tool result when available. |
@@ -219,7 +220,7 @@ Invoke-RestMethod "$apiUrl/admin/login" -Method Post -Headers $adminHeaders -Con
 
 Upload limits are 5 MiB, 50 PDF pages, 200,000 normalized characters, and 500 chunks per document. PDF extraction preserves one-based page numbers and requires a text layer. TXT and Markdown citations use `null` for the page. LangChain splits each page independently. A unique content hash and a database transaction keep the document and its chunks consistent, including when identical uploads arrive concurrently.
 
-pgvector ranks chunks by exact cosine similarity. The answer flow applies an evidence threshold and checks that useful query terms appear in the selected excerpt. That guard favors abstention when a retrieved passage mentions the subject but lacks the requested fact. It can also reject a heavily paraphrased question. The server assembles answers from verbatim excerpts and populates citation metadata from PostgreSQL. Text from uploaded documents is treated as data, and chunks matching instruction-like patterns are excluded from the answer candidates. In Gemini mode, eligible excerpts and the question are sent to the provider, which returns excerpt IDs without tool access.
+Retrieval combines exact pgvector cosine search with indexed PostgreSQL full-text search. Common paraphrases such as “refundable rental bond” and “written rent estimate” are normalized before embedding and lexical search. The reranker checks useful query terms and compares the question to candidate sentences or adjacent sentences from the same paragraph. The server quotes only verbatim excerpts and fills citation metadata from PostgreSQL. If an excerpt mentions a property but lacks the requested fact, the answer can abstain. Chunks matching instruction-like patterns are excluded from answer candidates. Gemini mode sends eligible excerpts and the question to the provider, which returns excerpt IDs without tool access. [PostgreSQL text search](https://www.postgresql.org/docs/current/textsearch-controls.html)
 
 ```powershell
 $ragBody = @{ question = 'How much is the standard security deposit?' } | ConvertTo-Json -Compress
@@ -228,7 +229,7 @@ Invoke-RestMethod "$apiUrl/knowledge/answer" -Method Post -Headers $adminHeaders
 .\.venv\Scripts\python.exe -m pytest -q -s backend/tests/test_knowledge.py::test_knowledge_evaluation
 ```
 
-The evaluation uses eight answerable and six unsupported questions against the four fictional sample documents. See the [evaluation dataset](backend/tests/data/knowledge_eval.json) and [observed results](BUILD_STATE.md#module-2--rag-knowledge-engine).
+The evaluation uses 12 answerable questions, including four paraphrases, and seven unsupported questions against the four fictional sample documents. See the [evaluation dataset](backend/tests/data/knowledge_eval.json).
 
 ## Text agent
 
@@ -242,7 +243,7 @@ flowchart LR
     Reply --> Commit[Commit transcript, tool result, and conversation state]
 ```
 
-Each turn starts a bounded LangGraph run from saved PostgreSQL state. The graph has no loop and caps execution at six steps as a guard. It can retrieve knowledge, search listings, check live availability, fetch live pricing, book a viewing, look up a viewing from the same conversation, or queue a human handoff. The tools reuse the existing services. The model classifies intent only. Confirmation, tool arguments, and customer-visible business facts are checked by server code.
+Each turn starts a bounded LangGraph run from saved PostgreSQL state. It handles greetings, property details and comparisons, current rent and availability, policies and amenities, bookings and cancellations, and human handoff. Local routing combines explicit intent rules with embedded examples for ambiguous read-only requests. The optional Gemini router returns a structured intent. The server validates references and tool arguments and asks for missing details. Booking and cancellation require separate confirmation of a current proposal. Cancellation is scoped to the conversation that created the viewing. Relative spoken times such as “tomorrow at three PM” use India time. Include a UTC offset for a time in another zone.
 
 Send a new `request_id` for each new message and reuse that ID and payload for retries. A replay returns the original receipt. Reusing the ID for different input returns HTTP `409`. A booking draft can be supplied over several turns, with an ISO 8601 start time including an offset and a name and email. If the customer supplies no end time, the draft proposes 30 minutes. To confirm, send a new turn with `message` set to `confirm` and `confirmation_id` set to the current proposal UUID. A proposal expires after 10 minutes, and a revised proposal gets a new UUID. The booking and the turn receipt commit together.
 
@@ -270,29 +271,17 @@ Invoke-RestMethod $agentTurnUrl -Method Post -Headers $adminHeaders -WebSession 
 
 ## Browser voice
 
-The microphone uses an AudioWorklet and a secure browser context such as localhost. PCM input is mono, signed 16-bit little-endian at 16 kHz, in 20 ms WebSocket frames of 640 bytes. The turn detector starts after 60 ms above its energy threshold, closes an utterance after 600 ms of silence, and caps an utterance at 15 seconds. Each completed utterance goes to one transcription request. The connection can buffer one upcoming turn while the previous turn is processing. [AudioWorklet](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorklet) · [Microphone access](https://developer.mozilla.org/en-US/docs/Web/API/MediaDevices/getUserMedia)
+The microphone uses an AudioWorklet and a secure browser context such as localhost. PCM input is mono, signed 16-bit little-endian at 16 kHz, in 20 ms WebSocket frames of 640 bytes. The turn detector estimates quiet background noise, starts after 60 ms of sustained sound, allows an 800 ms pause, and caps an utterance at 15 seconds. If browser backpressure drops audio, the detector discards the rest of that utterance and asks the caller to repeat it. Vosk draft text is displayed separately. Only the finalized transcript reaches the agent and is stored, with one request ID per detected utterance. Deepgram's current adapter transcribes completed utterances. [AudioWorklet](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorklet) · [Vosk recognition API](https://github.com/alphacep/vosk-api/blob/master/python/vosk/transcriber/transcriber.py)
 
-The first socket message is `start` with `consent: true`, `consent_version`, and `provider_profile` from `/voice/config`. The server replies with a session ID and a reconnect token. A reconnect resends both credentials and restores up to 60 messages and the active viewing proposal. Call control messages include `pause`, `resume`, and `end`. A spoken viewing request can prepare a proposal. Select **Confirm appointment** to send its ID and an explicit confirmation. A speech onset interrupts current playback and suppresses audio from an earlier reply still being generated.
+The first socket message is `start` with `consent: true`, `consent_version`, and `provider_profile` from `/voice/config`. The server replies with a session ID and a reconnect token. A reconnect resends both credentials and restores up to 60 messages and the active proposal. Call control messages include `pause`, `resume`, and `end`. Select **Confirm appointment** or **Confirm cancellation** to send the current proposal ID and authorize that action. A speech onset interrupts current playback and suppresses audio from an earlier reply still being generated.
 
 PostgreSQL stores consent, transcripts, replies, and summaries. The app keeps raw audio in memory while handling it. The console names any configured external processors before asking for consent. The reconnect token stays in the open tab's memory, so a full page reload starts a new call. The session guard is local to one API process.
 
 ### Real speech without provider credentials
 
-For Docker Compose, you can enable offline Indian English recognition and use a device-local Indian English voice for replies. After the [initial local setup](#local-setup-with-powershell-and-docker-desktop), run the following commands from the repository root.
-
-```powershell
-New-Item -ItemType Directory -Path '.model-cache' -Force | Out-Null
-Invoke-WebRequest 'https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip' -OutFile '.model-cache/vosk-model-small-en-in-0.4.zip'
-Expand-Archive '.model-cache/vosk-model-small-en-in-0.4.zip' -DestinationPath '.model-cache'
-docker compose cp '.model-cache/vosk-model-small-en-in-0.4' 'api:/app/.model-cache/'
-```
-
-Set these values in the project's `.env`, then apply them with `docker compose up --build -d --wait`.
+The Docker image downloads and verifies the Indian English model during build. Remove an older `VOICE_STT_PROVIDER=mock` override to use this default. For Indian English replies, add the following to `.env` and run `docker compose up --build -d --wait`.
 
 ```dotenv
-INSTALL_VOSK=true
-VOICE_STT_PROVIDER=vosk
-VOICE_VOSK_MODEL=.model-cache/vosk-model-small-en-in-0.4
 VOICE_TTS_PROVIDER=browser
 VOICE_TTS_LANGUAGE=en-IN
 ```
@@ -313,7 +302,7 @@ $env:VOICE_TTS_PROVIDER = 'browser'
 .\.venv\Scripts\python.exe -m uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000 --ws-max-size 8192 --no-access-log
 ```
 
-In **Mock microphone mode**, any detected utterance becomes “What is the rent at Cedar Court?” Use `VOICE_TTS_PROVIDER=mock` to test audio clips without an OS voice. For cloud adapters, supply the relevant keys through the API environment or `.env`. [Deepgram transcription](https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded) · [ElevenLabs text to speech](https://elevenlabs.io/docs/api-reference/text-to-speech/convert)
+In **Mock microphone mode**, any detected utterance becomes “What is the rent at Cedar Court?” Use `VOICE_STT_PROVIDER=mock` explicitly to enable this mode. Use `VOICE_TTS_PROVIDER=mock` to test audio clips without an OS voice. Real speech-provider errors appear in the call UI. The API can continue serving text while an offline model fails its initialization check. For cloud adapters, supply the relevant keys through the API environment or `.env`. [Deepgram languages](https://developers.deepgram.com/docs/models-languages-overview) · [ElevenLabs text to speech](https://elevenlabs.io/docs/api-reference/text-to-speech/convert)
 
 ### Voice tests and timing
 
@@ -352,9 +341,9 @@ The following results come from the seeded PostgreSQL and pgvector test database
 
 | Measure | Observed result |
 | --- | ---: |
-| Relevant chunk at rank 1 and in top 5 | 8/8 at each cutoff |
-| Correct supported answers and verifiable citations | 8/8 each |
-| Unsupported questions correctly declined | 6/6 |
+| Relevant chunk at rank 1 and in top 5 | 12/12 at each cutoff |
+| Correct supported answers and verifiable citations | 12/12 each |
+| Unsupported questions correctly declined | 7/7 |
 | Expected tool selected | 6/6 |
 | Confirmed viewing created and found by the appointment tool | 3/3 |
 | Failure recovery | 1/1 appointment lookup scenario, 2/2 timeout or invalid knowledge-tool cases, and 1/1 speech test covering transcription and synthesis failures |
@@ -368,7 +357,7 @@ The recorded call produced these two real offline observations. They include col
 
 Run the [evaluation fixture](backend/tests/test_release_evaluation.py) with `python -m pytest -q -s backend/tests/test_release_evaluation.py backend/tests/test_knowledge.py::test_knowledge_evaluation`. The [GitHub Actions workflow](.github/workflows/ci.yml) runs backend tests, validates migrations, builds the frontend, and runs the browser integration suite. See [BUILD_STATE.md](BUILD_STATE.md) for the executed local checks and results.
 
-Local release verification passed 92 backend tests and all three browser scenarios against the packaged Docker Compose stack.
+Local verification passed 97 backend tests and all three browser scenarios against the packaged Docker Compose stack with offline recognition and Indian English playback.
 
 ## Known limitations and future improvements
 

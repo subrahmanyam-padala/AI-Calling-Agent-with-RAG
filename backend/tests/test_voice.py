@@ -7,14 +7,16 @@ from struct import pack
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 from httpx2 import AsyncClient, MockTransport, Response
 from sqlalchemy import select
 from starlette.websockets import WebSocketDisconnect
 
 from backend.app.db.models import VoiceSession
-from backend.app.voice.audio import FRAME_BYTES, FRAME_SAMPLES, TurnDetector
+from backend.app.main import create_app
+from backend.app.voice.audio import END_SILENCE_FRAMES, FRAME_BYTES, FRAME_SAMPLES, TurnDetector
 from backend.app.voice.protocol import CONSENT_VERSION
-from backend.app.voice.providers import DeepgramTranscriber, ElevenLabsSynthesizer, MockSynthesizer, SpeechError
+from backend.app.voice.providers import DeepgramTranscriber, ElevenLabsSynthesizer, MockSynthesizer, SpeechError, VoskTranscriber
 
 PATH = "/api/v1/voice/ws"
 ORIGIN = {"origin": "http://127.0.0.1:5173"}
@@ -29,7 +31,7 @@ def start(socket, **details):
 
 
 def say(socket, voice_frames=12):
-    for frame in [VOICED] * voice_frames + [QUIET] * 30:
+    for frame in [VOICED] * voice_frames + [QUIET] * END_SILENCE_FRAMES:
         socket.send_bytes(frame)
 
 
@@ -48,15 +50,37 @@ def test_turn_detector_has_onset_short_noise_filter_and_end_silence():
     assert not vad.feed(VOICED).started
     assert not vad.feed(VOICED).started
     assert vad.feed(VOICED).started
-    for _ in range(29):
+    for _ in range(END_SILENCE_FRAMES - 1):
         assert not vad.feed(QUIET).finished
     rejected = vad.feed(QUIET)
     assert rejected.finished and rejected.utterance is None
     for _ in range(12):
         vad.feed(VOICED)
-    for _ in range(30):
+    for _ in range(END_SILENCE_FRAMES):
         accepted = vad.feed(QUIET)
     assert accepted.finished and accepted.utterance == VOICED * 12 + QUIET * 5
+
+
+def test_turn_detector_tolerates_a_pause_and_discards_truncated_audio():
+    vad = TurnDetector()
+    background = pack("<h", 220) * FRAME_SAMPLES
+    for _ in range(50):
+        assert not vad.feed(background).started
+    for _ in range(8):
+        vad.feed(VOICED)
+    for _ in range(25):
+        assert not vad.feed(background).finished
+    for _ in range(8):
+        vad.feed(VOICED)
+    vad.discard_until_silence()
+    for _ in range(12):
+        assert not vad.feed(VOICED).started
+    for _ in range(END_SILENCE_FRAMES):
+        result = vad.feed(background)
+    assert result.finished and result.utterance is None
+    for _ in range(3):
+        result = vad.feed(VOICED)
+    assert result.started
 
 
 def test_origin_and_consent_are_required(client, engine):
@@ -71,6 +95,53 @@ def test_origin_and_consent_are_required(client, engine):
         assert socket.receive_json()["code"] == "consent_required"
     with engine.connect() as db:
         assert not db.scalars(select(VoiceSession)).all()
+
+
+def test_offline_model_initialization_failure_disables_calls(client, monkeypatch):
+    def missing_model(self):
+        raise FileNotFoundError("Test model unavailable")
+
+    monkeypatch.setattr(VoskTranscriber, "prepare", missing_model)
+    settings = client.app.state.settings.model_copy(update={"voice_stt_provider": "vosk"})
+    with TestClient(create_app(settings)) as broken:
+        playback = broken.get("/api/v1/voice/config").json()
+        assert playback["stt_provider"] == "vosk" and not playback["enabled"]
+        assert "could not load its model" in playback["unavailable_reason"]
+        with broken.websocket_connect(PATH, headers=ORIGIN) as socket:
+            assert socket.receive_json()["code"] == "recognizer_unavailable"
+        assert broken.get("/health/live").status_code == 200
+
+
+def test_preview_does_not_route_and_distinct_final_utterances_do(client):
+    class FixtureRecognition:
+        def __init__(self):
+            self.messages = iter(("Good morning", "Is unit A-302 available?"))
+
+        async def preview(self, pcm):
+            return "draft words"
+
+        async def transcribe(self, pcm):
+            return next(self.messages)
+
+    client.app.state.voice = replace(client.app.state.voice, transcriber=FixtureRecognition())
+    with client.websocket_connect(PATH, headers=ORIGIN) as socket:
+        conversation = start(socket)["conversation_id"]
+        for _ in range(51):
+            socket.send_bytes(VOICED)
+        partial = next_event(socket, "transcript_partial")
+        assert partial["text"] == "draft words"
+        assert client.get(f"/api/v1/conversations/{conversation}/messages").json() == []
+        for _ in range(END_SILENCE_FRAMES):
+            socket.send_bytes(QUIET)
+        final = next_event(socket, "transcript")
+        assert final["text"] == "Good morning" and final["request_id"] == partial["request_id"]
+        assert next_event(socket, "turn")["turn"]["intent"] == "greeting"
+        say(socket)
+        second = next_event(socket, "transcript")
+        assert second["text"] == "Is unit A-302 available?" and second["request_id"] != final["request_id"]
+        assert next_event(socket, "turn")["turn"]["action"]["name"] == "check_availability"
+    messages = client.get(f"/api/v1/conversations/{conversation}/messages").json()
+    assert [message["content"] for message in messages if message["role"] == "user"] == [final["text"], second["text"]]
 
 
 def test_pcm_to_live_tool_to_audio_and_persisted_transcript(client, engine):
@@ -124,7 +195,7 @@ def test_pause_drops_audio_and_speech_onset_interrupts_previous_playback(client)
         assert next_event(socket, "interrupted")["request_id"] == speech["request_id"]
         for _ in range(8):
             socket.send_bytes(VOICED)
-        for _ in range(30):
+        for _ in range(END_SILENCE_FRAMES):
             socket.send_bytes(QUIET)
         assert next_event(socket, "turn")["turn"]["number"] == 2
 

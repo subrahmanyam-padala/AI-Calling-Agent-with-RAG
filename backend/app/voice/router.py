@@ -22,10 +22,12 @@ def config(request: Request) -> dict:
         processors.append("ElevenLabs receives reply text to generate speech.")
     if "gemini" in (settings.agent_router, settings.rag_answer_provider):
         processors.append("Gemini may receive transcripts and relevant excerpts to process requests.")
+    reason = request.app.state.voice_unavailable_reason
     return {"consent_version": CONSENT_VERSION, "stt_provider": settings.voice_stt_provider,
             "tts_provider": settings.voice_tts_provider, "tts_language": settings.voice_tts_language,
             "provider_profile": provider_profile(settings),
-            "processors": processors, "enabled": settings.public_voice_enabled}
+            "processors": processors, "enabled": settings.public_voice_enabled and reason is None,
+            "unavailable_reason": reason if settings.public_voice_enabled else None}
 
 
 @router.websocket("/ws")
@@ -36,6 +38,11 @@ async def audio_socket(socket: WebSocket) -> None:
     origin = socket.headers.get("origin")
     allowed = {value.strip() for value in socket.app.state.settings.voice_allowed_origins.split(",")}
     if origin is not None and origin not in allowed:
+        await socket.close(1008)
+        return
+    if reason := socket.app.state.voice_unavailable_reason:
+        await socket.accept()
+        await socket.send_json({"type": "error", "code": "recognizer_unavailable", "message": reason})
         await socket.close(1008)
         return
     address = socket.client.host if socket.client else "unknown"
