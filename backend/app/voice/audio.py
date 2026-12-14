@@ -9,7 +9,7 @@ SAMPLE_RATE = 16_000
 FRAME_MS = 20
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1_000
 FRAME_BYTES = FRAME_SAMPLES * 2
-END_SILENCE_FRAMES = 40
+END_SILENCE_FRAMES = 65
 _PREVIEW_FRAMES = 50
 
 
@@ -19,6 +19,8 @@ class Detection:
     utterance: bytes | None = None
     finished: bool = False
     preview: bytes | None = None
+    voiced_ms: int = 0
+    endpoint: str | None = None
 
 
 class TurnDetector:
@@ -45,7 +47,7 @@ class TurnDetector:
             raise ValueError("Use 20 ms PCM16 frames at 16 kHz")
         samples = unpack(f"<{FRAME_SAMPLES}h", frame)
         level = sqrt(sum(sample * sample for sample in samples) / FRAME_SAMPLES)
-        voiced = level >= max(450 if not self._active else 350, self._noise * 2.8)
+        voiced = level >= max(350 if not self._active else 260, self._noise * 2.8)
         if self._discarding:
             self._silent = 0 if voiced else self._silent + 1
             if self._silent >= END_SILENCE_FRAMES:
@@ -72,9 +74,11 @@ class TurnDetector:
 
         # Keep a little trailing silence for the recognizer.
         frames = self._active[:len(self._active) - max(0, self._silent - 5)]
-        utterance = b"".join(frames) if self._voiced >= 6 else None
+        voiced_ms = self._voiced * FRAME_MS
+        endpoint = "silence" if self._silent >= END_SILENCE_FRAMES else "duration_limit"
+        utterance = b"".join(frames) if voiced_ms >= 200 and endpoint == "silence" else None
         self.reset()
-        return Detection(utterance=utterance, finished=True)
+        return Detection(utterance=utterance, finished=True, voiced_ms=voiced_ms, endpoint=endpoint)
 
 
 def wav_bytes(pcm: bytes) -> bytes:

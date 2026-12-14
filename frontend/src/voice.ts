@@ -1,6 +1,7 @@
 export type VoiceConfig = {
   consent_version: string
   stt_provider: string
+  stt_model: string | null
   tts_provider: string
   tts_language: string | null
   provider_profile: string
@@ -41,6 +42,8 @@ type CallCallbacks = {
   ended: (summary: string) => void
 }
 
+const ECHO_DRAIN_MS = 300
+
 export class BrowserCall {
   private connection?: WebSocket
   private context?: AudioContext
@@ -49,6 +52,12 @@ export class BrowserCall {
   private player?: HTMLAudioElement
   private playbackUrl?: string
   private playbackId?: string
+  private echoTimer?: number
+  private echoBlockedUntil = 0
+  private playbackWatchdog?: number
+  private captureEpoch = 0
+  private captureEnabled = false
+  private captureSettings?: MediaTrackSettings
   private resume?: { conversation_id: string; resume_token: string }
   private retryTimer?: number
   private reconnects = 0
@@ -74,16 +83,17 @@ export class BrowserCall {
         return
       }
       this.stream = stream
+      this.captureSettings = stream.getAudioTracks()[0]?.getSettings()
       this.enableMic(false)
       if (context.sampleRate !== 16000) throw new Error('This browser could not open a 16 kHz audio stream.')
       await context.audioWorklet.addModule('/pcm-worklet.js')
       if (this.closed) return
-      this.worklet = new AudioWorkletNode(context, 'pcm-capture')
+      this.worklet = new AudioWorkletNode(context, 'pcm-capture', { channelCount: 1, channelCountMode: 'explicit' })
       context.createMediaStreamSource(stream).connect(this.worklet).connect(context.destination)
       let audioInterrupted = false
-      this.worklet.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
+      this.worklet.port.onmessage = ({ data }: MessageEvent<{ pcm: ArrayBuffer; epoch: number }>) => {
         const socket = this.connection
-        if (!this.accepted || this.paused || this.ending || socket?.readyState !== WebSocket.OPEN) {
+        if (!this.captureEnabled || data.epoch !== this.captureEpoch || socket?.readyState !== WebSocket.OPEN) {
           audioInterrupted = false
           return
         }
@@ -95,7 +105,7 @@ export class BrowserCall {
           this.send({ type: 'reset_audio' })
           audioInterrupted = false
         }
-        socket.send(data)
+        socket.send(data.pcm)
       }
       stream.getAudioTracks()[0]?.addEventListener('ended', () => {
         if (!this.closed) {
@@ -118,17 +128,21 @@ export class BrowserCall {
 
   setPaused(paused: boolean) {
     this.paused = paused
-    this.enableMic(!paused && this.accepted)
     if (paused) {
       this.stopPlayback()
       this.ui.preview('')
     }
+    this.enableMic(!paused && this.accepted)
     this.send({ type: paused ? 'pause' : 'resume' })
     this.ui.phase(paused ? 'paused' : 'listening')
   }
 
   confirm(confirmationId: string) {
     this.send({ type: 'confirm_viewing', request_id: crypto.randomUUID(), confirmation_id: confirmationId })
+  }
+
+  interruptReply() {
+    if (this.playbackId) this.finishPlayback(this.playbackId)
   }
 
   end() {
@@ -143,6 +157,7 @@ export class BrowserCall {
     this.closed = true
     window.clearTimeout(this.retryTimer)
     this.stopPlayback()
+    this.enableMic(false)
     this.connection?.close()
     this.stream?.getTracks().forEach(track => track.stop())
     this.worklet?.disconnect()
@@ -159,6 +174,8 @@ export class BrowserCall {
     socket.onopen = () => this.send({
       type: 'start', consent: true, consent_version: this.config.consent_version,
       provider_profile: this.config.provider_profile,
+      capture: { encoding: 'pcm_s16le', sample_rate: 16000, channels: 1, frame_ms: 20,
+        device_sample_rate: this.captureSettings?.sampleRate, echo_cancellation: this.captureSettings?.echoCancellation },
       ...this.resume, paused: this.paused || this.ending,
     })
     socket.onmessage = ({ data }) => {
@@ -223,7 +240,7 @@ export class BrowserCall {
         if (!this.paused && !this.ending) this.play(event)
         break
       case 'interrupted':
-        if (this.playbackId === event.request_id) this.stopPlayback()
+        if (this.playbackId === event.request_id) this.finishPlayback(event.request_id)
         break
       case 'latency':
         this.ui.timing(event)
@@ -249,19 +266,15 @@ export class BrowserCall {
   private play(event: Extract<ServerEvent, {type: 'speech'}>) {
     this.stopPlayback()
     this.playbackId = event.request_id
+    this.enableMic(false)
     this.ui.phase('speaking')
     const startedAt = performance.now()
     const started = () => {
       if (this.playbackId === event.request_id) this.ui.playback(performance.now() - startedAt)
     }
     const unavailable = 'Audio playback is unavailable. You can read the reply in the transcript.'
-    const done = (error?: string) => {
-      if (this.playbackId !== event.request_id) return
-      this.stopPlayback()
-      this.send({ type: 'playback_done', request_id: event.request_id })
-      if (!this.paused && !this.ending) this.ui.phase('listening')
-      if (error) this.ui.error(error)
-    }
+    const done = (error?: string) => this.finishPlayback(event.request_id, error)
+    this.playbackWatchdog = window.setTimeout(() => done(unavailable), 90_000)
     if (event.audio && event.mime_type) {
       const samples = Uint8Array.from(atob(event.audio), char => char.charCodeAt(0))
       this.playbackUrl = URL.createObjectURL(new Blob([samples], { type: event.mime_type }))
@@ -294,6 +307,9 @@ export class BrowserCall {
   }
 
   private stopPlayback() {
+    window.clearTimeout(this.echoTimer)
+    window.clearTimeout(this.playbackWatchdog)
+    if (this.playbackId) this.echoBlockedUntil = performance.now() + ECHO_DRAIN_MS
     this.playbackId = undefined
     this.player?.pause()
     this.player = undefined
@@ -302,8 +318,31 @@ export class BrowserCall {
     window.speechSynthesis?.cancel()
   }
 
+  private finishPlayback(requestId: string, error?: string) {
+    if (this.playbackId !== requestId) return
+    this.stopPlayback()
+    this.echoTimer = window.setTimeout(() => {
+      if (!this.accepted || this.closed || this.paused || this.ending) return
+      this.send({ type: 'playback_done', request_id: requestId })
+      this.enableMic(true)
+      this.ui.phase('listening')
+      if (error) this.ui.error(error)
+    }, ECHO_DRAIN_MS)
+  }
+
   private enableMic(enabled: boolean) {
-    this.worklet?.port.postMessage('reset')
+    if (enabled) {
+      const drainRemaining = this.echoBlockedUntil - performance.now()
+      if (drainRemaining > 0) {
+        window.clearTimeout(this.echoTimer)
+        this.echoTimer = window.setTimeout(() => {
+          if (this.accepted && !this.paused && !this.ending && !this.closed) this.enableMic(true)
+        }, drainRemaining)
+        return
+      }
+    }
+    this.captureEnabled = enabled
+    this.worklet?.port.postMessage({ enabled, epoch: ++this.captureEpoch })
     this.stream?.getAudioTracks().forEach(track => { track.enabled = enabled })
   }
 

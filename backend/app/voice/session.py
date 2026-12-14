@@ -1,4 +1,5 @@
 import asyncio
+import re
 from base64 import b64encode
 from contextlib import suppress
 from dataclasses import dataclass
@@ -16,9 +17,10 @@ from backend.app.core.access import RateLimits
 from backend.app.core.errors import ApiError
 from backend.app.core.logging import logger
 from backend.app.db.models import VoiceTiming
-from backend.app.voice.audio import TurnDetector
+from backend.app.voice.audio import FRAME_MS, SAMPLE_RATE, TurnDetector
 from backend.app.voice.protocol import CONSENT_VERSION, CONTROLS, Confirm, PlaybackDone, Start
 from backend.app.voice.providers import PreviewTranscriber, Speech, SpeechError, Synthesizer, Transcriber
+from backend.app.voice.recognition import Recognition, diagnostic_text, rejection_reason
 from backend.app.voice.storage import CallSnapshot, ConnectedCall, call_snapshot, connect_call
 
 SPEECH_TIMEOUT = 12
@@ -33,6 +35,9 @@ class VoiceRuntime:
     profile: str
     active: set[UUID]
     rates: RateLimits
+    stt_model: str | None = None
+    minimum_confidence: float = 0.68
+    log_transcript_text: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,6 +47,7 @@ class AudioJob:
     generation: int
     epoch: int
     endpoint_at: float
+    voiced_ms: int
 
 
 class VoiceSocket:
@@ -76,7 +82,13 @@ class VoiceSocket:
             self.call = await asyncio.to_thread(self._connect, start)
             if self.call.id in self.runtime.active:
                 raise ApiError(409, "call_busy", "The previous connection is still closing. Try reconnecting.")
-        except (ValidationError, TimeoutError):
+        except ValidationError as exc:
+            if any(error["loc"][:1] == ("capture",) for error in exc.errors()):
+                await self._reject("invalid_audio_format", "Use 16 kHz mono PCM16 microphone audio.")
+            else:
+                await self._reject("consent_required", "Start with a valid consent message.")
+            return
+        except TimeoutError:
             await self._reject("consent_required", "Start with a valid consent message.")
             return
         except ApiError as exc:
@@ -87,6 +99,12 @@ class VoiceSocket:
             return
 
         self.runtime.active.add(self.call.id)
+        capture = start.capture
+        logger.info("voice_capture_format", extra={"fields": {
+            "conversation_id": str(self.call.id), "sample_rate": SAMPLE_RATE, "channels": 1, "frame_ms": FRAME_MS,
+            "encoding": "pcm_s16le", "device_sample_rate": capture.device_sample_rate if capture else None,
+            "echo_cancellation": capture.echo_cancellation if capture else None,
+        }})
         self.paused = start.paused
         worker = None
         try:
@@ -126,7 +144,7 @@ class VoiceSocket:
             if event["type"] == "websocket.disconnect":
                 return
             if (frame := event.get("bytes")) is not None:
-                if not self.paused:
+                if not self.paused and self.playing is None:
                     await self._audio(frame)
                 continue
 
@@ -140,6 +158,9 @@ class VoiceSocket:
             if isinstance(control, PlaybackDone):
                 if self.playing == control.request_id:
                     self.playing = None
+                    self._reset_audio()
+                    if not self.paused and not self.ending:
+                        await self._send("state", status="listening")
                 continue
             if isinstance(control, Confirm):
                 if self.paused:
@@ -176,7 +197,12 @@ class VoiceSocket:
             request_id, self.utterance_id = self.utterance_id, None
             self._stop_preview()
             if detection.utterance and request_id:
-                await self._enqueue(AudioJob(request_id, detection.utterance, self.generation, self.epoch, perf_counter()))
+                await self._enqueue(AudioJob(request_id, detection.utterance, self.generation, self.epoch,
+                                             perf_counter(), detection.voiced_ms))
+            elif request_id and detection.endpoint == "duration_limit":
+                await self._failed_stage("speech_too_long", "That turn reached the recording limit. Please repeat it in a shorter sentence.")
+            elif request_id and detection.voiced_ms:
+                await self._failed_stage("speech_too_short", "I heard a brief sound. Please repeat your full question.")
             else:
                 await self._send("state", status="listening")
         elif (detection.preview and self.utterance_id and self.preview_task is None
@@ -248,31 +274,38 @@ class VoiceSocket:
             try:
                 if self.runtime.transcriber is None:
                     raise SpeechError("Speech recognition is disabled")
-                message = await asyncio.wait_for(self.runtime.transcriber.transcribe(job.pcm), timeout=SPEECH_TIMEOUT)
-                message = " ".join(message.split()).strip()
+                result = await asyncio.wait_for(self.runtime.transcriber.transcribe(job.pcm), timeout=SPEECH_TIMEOUT)
+                message = " ".join(result.text.split())
             except (SpeechError, TimeoutError, AttributeError, TypeError):
+                self._log_recognition(job, _elapsed(started), "provider_error")
                 await self._failed_stage("transcription_failed", "Speech recognition could not process that audio. Please try again.", job.epoch)
                 return
             if job.epoch != self.epoch:
                 return
-            if not message:
-                await self._failed_stage("no_speech", "I could not make out those words. Please try again.", job.epoch)
-                return
             transcription_ms = _elapsed(started)
+            word_count = len(re.findall(r"[^\W_]+", message))
+            reason = rejection_reason(result, word_count, job.voiced_ms, self.runtime.minimum_confidence)
+            if reason:
+                self._log_recognition(job, transcription_ms, reason, result, word_count)
+                code = "no_speech" if reason == "no_speech" else "transcript_uncertain"
+                await self._failed_stage(code, "I couldn't make out your full question. Please repeat it.", job.epoch)
+                return
             try:
                 request = TurnRequest(request_id=request_id, message=message)
             except ValidationError:
+                self._log_recognition(job, transcription_ms, "invalid_text", result, word_count)
                 await self._failed_stage("invalid_transcript", "Please try a shorter spoken question.", job.epoch)
                 return
+            self._log_recognition(job, transcription_ms, "accepted", result, word_count, request.message)
         else:
             endpoint_at = perf_counter()
             generation = self.generation
             request_id = job.request_id
             request = TurnRequest(request_id=request_id, message="confirm", confirmation_id=job.confirmation_id)
 
-        await self._send("transcript", request_id=str(request_id), text=request.message)
         if self.paused:
             return
+        await self._send("transcript", request_id=str(request_id), text=request.message)
         started = perf_counter()
         task = asyncio.create_task(asyncio.to_thread(self._agent_turn, request))
         self.active_turn = task
@@ -317,6 +350,24 @@ class VoiceSocket:
         with self.runtime.sessions() as db:
             return self.runtime.agent.turn(db, self.call.id, request, channel="browser_voice")
 
+    def _log_recognition(
+        self, job: AudioJob, duration_ms: float, decision: str, result: Recognition | None = None,
+        words: int = 0, submitted_text: str | None = None,
+    ) -> None:
+        fields = {
+            "conversation_id": str(self.call.id), "request_id": str(job.request_id),
+            "provider": self.runtime.profile.split(",", 1)[0], "model": self.runtime.stt_model,
+            "sample_rate": SAMPLE_RATE, "channels": 1, "encoding": "pcm_s16le",
+            "audio_ms": round(len(job.pcm) * 500 / SAMPLE_RATE), "voiced_ms": job.voiced_ms,
+            "decode_ms": duration_ms, "result_words": words, "decision": decision,
+            "confidence": result.confidence if result else None, "weakest_word": result.weakest_word if result else None,
+        }
+        if self.runtime.log_transcript_text and result is not None:
+            fields["recognition_text"] = diagnostic_text(result.text)
+            if submitted_text is not None:
+                fields["submitted_text"] = diagnostic_text(submitted_text)
+        logger.info("voice_recognition", extra={"fields": fields})
+
     def _save_timing(self, request_id: UUID, fields: dict) -> None:
         with self.runtime.sessions.begin() as db:
             db.execute(insert(VoiceTiming).values(conversation_id=self.call.id, request_id=request_id, **fields)
@@ -352,6 +403,7 @@ class VoiceSocket:
         async with self.send_lock:
             if self.paused or generation != self.generation:
                 return
+            self._reset_audio()
             self.playing = request_id
             await self.socket.send_json({
                 "type": "speech", "request_id": str(request_id), "text": text, "mime_type": speech.mime_type,

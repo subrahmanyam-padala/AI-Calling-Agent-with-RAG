@@ -24,6 +24,7 @@ def config(request: Request) -> dict:
         processors.append("Gemini may receive transcripts and relevant excerpts to process requests.")
     reason = request.app.state.voice_unavailable_reason
     return {"consent_version": CONSENT_VERSION, "stt_provider": settings.voice_stt_provider,
+            "stt_model": request.app.state.voice.stt_model,
             "tts_provider": settings.voice_tts_provider, "tts_language": settings.voice_tts_language,
             "provider_profile": provider_profile(settings),
             "processors": processors, "enabled": settings.public_voice_enabled and reason is None,

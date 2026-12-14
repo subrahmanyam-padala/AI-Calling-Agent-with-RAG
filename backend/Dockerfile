@@ -31,6 +31,27 @@ PY
 fi
 SH
 
+COPY backend/requirements-voice-whisper.txt ./backend/
+ARG INSTALL_FASTER_WHISPER=false
+RUN if [ "$INSTALL_FASTER_WHISPER" = "true" ]; then \
+      pip install --no-cache-dir -r backend/requirements-voice-whisper.txt; \
+    fi
+RUN <<'SH'
+set -eu
+if [ "$INSTALL_FASTER_WHISPER" = "true" ]; then
+    HF_HUB_DISABLE_XET=1 python - <<'PY'
+from huggingface_hub import snapshot_download
+
+snapshot_download(
+    "Systran/faster-whisper-base.en",
+    revision="3d3d5dee26484f91867d81cb899cfcf72b96be6c",
+    local_dir="/opt/whisper/faster-whisper-base.en",
+    allow_patterns=["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"],
+)
+PY
+fi
+SH
+
 RUN groupadd --system --gid 10001 app && useradd --system --uid 10001 --gid app --create-home app \
     && mkdir -p /app/.model-cache && chown -R app:app /app
 COPY --chown=app:app alembic.ini ./

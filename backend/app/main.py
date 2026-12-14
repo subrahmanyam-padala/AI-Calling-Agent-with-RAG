@@ -38,7 +38,7 @@ from backend.app.knowledge.router import router as knowledge_router
 from backend.app.knowledge.embeddings import BgeEmbeddings
 from backend.app.knowledge.service import make_knowledge_service
 from backend.app.properties.router import router as property_router
-from backend.app.voice.providers import VoskTranscriber, speech_providers
+from backend.app.voice.providers import FasterWhisperTranscriber, VoskTranscriber, speech_providers
 from backend.app.voice.router import provider_profile, router as voice_router
 from backend.app.voice.session import VoiceRuntime
 
@@ -67,17 +67,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.agent = ConversationAgent(tools, llm, SemanticRouter(embeddings))
             async with AsyncClient(timeout=8) as client:
                 stt, tts = speech_providers(settings, client)
+                stt_model = {
+                    "vosk": settings.voice_vosk_model.name,
+                    "faster_whisper": settings.voice_whisper_model.name,
+                    "deepgram": settings.deepgram_model,
+                }.get(settings.voice_stt_provider)
                 app.state.voice_unavailable_reason = (
-                    "Speech recognition is disabled. Configure Vosk or Deepgram to start calls." if stt is None else None
+                    "Speech recognition is disabled. Configure a speech recognizer to start calls." if stt is None else None
                 )
-                if settings.public_voice_enabled and isinstance(stt, VoskTranscriber):
+                if settings.public_voice_enabled and isinstance(stt, (VoskTranscriber, FasterWhisperTranscriber)):
                     try:
                         await asyncio.to_thread(stt.prepare)
                     except Exception as exc:
-                        logger.error("voice_recognizer_init_failed", extra={"fields": {"error_type": type(exc).__name__}})
+                        logger.error("voice_recognizer_init_failed", extra={"fields": {
+                            "provider": settings.voice_stt_provider, "model": stt_model, "error_type": type(exc).__name__,
+                        }})
                         app.state.voice_unavailable_reason = "The offline speech recognizer could not load its model. Check the server configuration."
                 app.state.voice = VoiceRuntime(app.state.sessions, app.state.agent, stt, tts,
-                                               provider_profile(settings), set(), app.state.rates)
+                                               provider_profile(settings), set(), app.state.rates, stt_model,
+                                               settings.voice_min_confidence, settings.voice_log_transcript_text)
+                if settings.public_voice_enabled and app.state.voice_unavailable_reason is None:
+                    logger.info("voice_recognizer_ready", extra={"fields": {
+                        "provider": settings.voice_stt_provider, "model": stt_model,
+                    }})
                 retention = asyncio.create_task(retention_loop(
                     app.state.sessions, settings.conversation_retention_days, app.state.voice.active,
                 ))

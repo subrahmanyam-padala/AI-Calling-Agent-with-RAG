@@ -11,6 +11,7 @@ from httpx2 import AsyncClient, HTTPError
 
 from backend.app.core.config import Settings
 from backend.app.voice.audio import SAMPLE_RATE, wav_bytes
+from backend.app.voice.recognition import Recognition
 
 
 class SpeechError(Exception):
@@ -18,7 +19,7 @@ class SpeechError(Exception):
 
 
 class Transcriber(Protocol):
-    async def transcribe(self, pcm: bytes) -> str: ...
+    async def transcribe(self, pcm: bytes) -> Recognition: ...
 
 
 @runtime_checkable
@@ -37,8 +38,8 @@ class Synthesizer(Protocol):
 
 
 class MockTranscriber:
-    async def transcribe(self, pcm: bytes) -> str:
-        return "What is the rent at Cedar Court?"
+    async def transcribe(self, pcm: bytes) -> Recognition:
+        return Recognition("What is the rent at Cedar Court?")
 
 
 class BrowserSynthesizer:
@@ -65,7 +66,7 @@ class VoskTranscriber:
         self._slots = BoundedSemaphore(2)
         self._preview_slot = BoundedSemaphore(1)
 
-    async def transcribe(self, pcm: bytes) -> str:
+    async def transcribe(self, pcm: bytes) -> Recognition:
         return await asyncio.to_thread(self._recognize, pcm)
 
     def prepare(self) -> None:
@@ -76,9 +77,10 @@ class VoskTranscriber:
                 self._model = Model(str(self._model_path))
 
     async def preview(self, pcm: bytes) -> str:
-        return await asyncio.to_thread(self._recognize, pcm, partial=True)
+        result = await asyncio.to_thread(self._recognize, pcm, partial=True)
+        return result.text
 
-    def _recognize(self, pcm: bytes, *, partial: bool = False) -> str:
+    def _recognize(self, pcm: bytes, *, partial: bool = False) -> Recognition:
         slots = self._preview_slot if partial else self._slots
         if not slots.acquire(blocking=False):
             raise SpeechError("The local recognizer is busy")
@@ -87,15 +89,70 @@ class VoskTranscriber:
 
             self.prepare()
             recognizer = KaldiRecognizer(self._model, SAMPLE_RATE)
+            recognizer.SetWords(not partial)
             segments = []
             for offset in range(0, len(pcm), 8_000):
                 if recognizer.AcceptWaveform(pcm[offset:offset + 8_000]):
-                    segments.append(json.loads(recognizer.Result())["text"])
+                    segments.append(json.loads(recognizer.Result()))
             if partial:
-                segments.append(json.loads(recognizer.PartialResult())["partial"])
-            else:
-                segments.append(json.loads(recognizer.FinalResult())["text"])
-            return " ".join(segment for segment in segments if segment)
+                segments.append({"text": json.loads(recognizer.PartialResult())["partial"]})
+                return Recognition(" ".join(segment["text"] for segment in segments if segment["text"]))
+            segments.append(json.loads(recognizer.FinalResult()))
+            words = [item["conf"] for segment in segments for item in segment.get("result", [])]
+            return Recognition.from_words(" ".join(segment["text"] for segment in segments if segment["text"]), words)
+        except Exception as exc:
+            raise SpeechError("The local recognizer could not transcribe the utterance") from exc
+        finally:
+            slots.release()
+
+
+class FasterWhisperTranscriber:
+    def __init__(self, model_path: Path, cpu_threads: int) -> None:
+        self._model_path = model_path
+        self._cpu_threads = cpu_threads
+        self._model = None
+        self._lock = Lock()
+        self._slots = BoundedSemaphore(1)
+        self._preview_slot = BoundedSemaphore(1)
+
+    def prepare(self) -> None:
+        from faster_whisper import WhisperModel
+
+        with self._lock:
+            if self._model is None:
+                if not (self._model_path / "model.bin").is_file():
+                    raise FileNotFoundError("The local Faster-Whisper model is missing")
+                self._model = WhisperModel(str(self._model_path), device="cpu", compute_type="int8",
+                                           cpu_threads=self._cpu_threads, num_workers=2, local_files_only=True)
+
+    async def transcribe(self, pcm: bytes) -> Recognition:
+        return await asyncio.to_thread(self._recognize, pcm, partial=False)
+
+    async def preview(self, pcm: bytes) -> str:
+        # Limit extra decoding to two snapshots in the beginning of a longer utterance.
+        if not 2 <= len(pcm) / (2 * SAMPLE_RATE) < 4:
+            return ""
+        result = await asyncio.to_thread(self._recognize, pcm, partial=True)
+        return result.text
+
+    def _recognize(self, pcm: bytes, *, partial: bool) -> Recognition:
+        import numpy as np
+
+        slots = self._preview_slot if partial else self._slots
+        if not slots.acquire(blocking=False):
+            raise SpeechError("The local recognizer is busy")
+        try:
+            self.prepare()
+            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+            segments, _ = self._model.transcribe(
+                samples, language="en", beam_size=1 if partial else 5, word_timestamps=not partial,
+                condition_on_previous_text=False, temperature=0, vad_filter=True,
+                vad_parameters={"min_speech_duration_ms": 180, "speech_pad_ms": 240},
+            )
+            decoded = list(segments)
+            text = " ".join(segment.text.strip() for segment in decoded)
+            probabilities = [word.probability for segment in decoded for word in (segment.words or ())]
+            return Recognition.from_words(text, probabilities)
         except Exception as exc:
             raise SpeechError("The local recognizer could not transcribe the utterance") from exc
         finally:
@@ -106,7 +163,7 @@ class DeepgramTranscriber:
     def __init__(self, client: AsyncClient, key: str, model: str, language: str = "en") -> None:
         self._client, self._key, self._model, self._language = client, key, model, language
 
-    async def transcribe(self, pcm: bytes) -> str:
+    async def transcribe(self, pcm: bytes) -> Recognition:
         try:
             response = await self._client.post(
                 "https://api.deepgram.com/v1/listen",
@@ -115,10 +172,13 @@ class DeepgramTranscriber:
                 content=wav_bytes(pcm),
             )
             response.raise_for_status()
-            transcript = response.json()["results"]["channels"][0]["alternatives"][0]["transcript"]
+            result = response.json()["results"]["channels"][0]["alternatives"][0]
+            transcript = result["transcript"]
             if not isinstance(transcript, str):
                 raise TypeError("Expected a transcript string")
-            return transcript
+            probabilities = [word["confidence"] for word in result.get("words", []) if "confidence" in word]
+            return Recognition.from_words(transcript, probabilities or
+                                          ([result["confidence"]] if "confidence" in result else []))
         except (HTTPError, ValueError, TypeError, KeyError, IndexError) as exc:
             raise SpeechError("Deepgram could not transcribe the utterance") from exc
 
@@ -154,6 +214,8 @@ def speech_providers(settings: Settings, client: AsyncClient) -> tuple[Transcrib
         stt = MockTranscriber()
     elif settings.voice_stt_provider == "vosk":
         stt = VoskTranscriber(settings.voice_vosk_model)
+    elif settings.voice_stt_provider == "faster_whisper":
+        stt = FasterWhisperTranscriber(settings.voice_whisper_model, settings.voice_whisper_cpu_threads)
     elif settings.voice_stt_provider == "deepgram" and settings.deepgram_api_key:
         stt = DeepgramTranscriber(client, settings.deepgram_api_key.get_secret_value(), settings.deepgram_model,
                                   settings.deepgram_language)

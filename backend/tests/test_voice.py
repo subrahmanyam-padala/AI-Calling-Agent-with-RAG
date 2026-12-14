@@ -17,6 +17,7 @@ from backend.app.main import create_app
 from backend.app.voice.audio import END_SILENCE_FRAMES, FRAME_BYTES, FRAME_SAMPLES, TurnDetector
 from backend.app.voice.protocol import CONSENT_VERSION
 from backend.app.voice.providers import DeepgramTranscriber, ElevenLabsSynthesizer, MockSynthesizer, SpeechError, VoskTranscriber
+from backend.app.voice.recognition import Recognition, diagnostic_text
 
 PATH = "/api/v1/voice/ws"
 ORIGIN = {"origin": "http://127.0.0.1:5173"}
@@ -44,6 +45,12 @@ def next_event(socket, event_type):
     raise AssertionError(f"No {event_type} event")
 
 
+def finish_reply(socket):
+    reply = next_event(socket, "speech")
+    socket.send_json({"type": "playback_done", "request_id": reply["request_id"]})
+    assert next_event(socket, "state")["status"] == "listening"
+
+
 def test_turn_detector_has_onset_short_noise_filter_and_end_silence():
     vad = TurnDetector()
     assert not vad.feed(QUIET).started
@@ -68,7 +75,7 @@ def test_turn_detector_tolerates_a_pause_and_discards_truncated_audio():
         assert not vad.feed(background).started
     for _ in range(8):
         vad.feed(VOICED)
-    for _ in range(25):
+    for _ in range(50):
         assert not vad.feed(background).finished
     for _ in range(8):
         vad.feed(VOICED)
@@ -93,6 +100,9 @@ def test_origin_and_consent_are_required(client, engine):
     with client.websocket_connect(PATH, headers=ORIGIN) as socket:
         socket.send_bytes(VOICED)
         assert socket.receive_json()["code"] == "consent_required"
+    with client.websocket_connect(PATH, headers=ORIGIN) as socket:
+        capture = {"encoding": "pcm_s16le", "sample_rate": 48000, "channels": 1, "frame_ms": 20}
+        assert start(socket, capture=capture)["code"] == "invalid_audio_format"
     with engine.connect() as db:
         assert not db.scalars(select(VoiceSession)).all()
 
@@ -121,7 +131,7 @@ def test_preview_does_not_route_and_distinct_final_utterances_do(client):
             return "draft words"
 
         async def transcribe(self, pcm):
-            return next(self.messages)
+            return Recognition(next(self.messages))
 
     client.app.state.voice = replace(client.app.state.voice, transcriber=FixtureRecognition())
     with client.websocket_connect(PATH, headers=ORIGIN) as socket:
@@ -136,6 +146,7 @@ def test_preview_does_not_route_and_distinct_final_utterances_do(client):
         final = next_event(socket, "transcript")
         assert final["text"] == "Good morning" and final["request_id"] == partial["request_id"]
         assert next_event(socket, "turn")["turn"]["intent"] == "greeting"
+        finish_reply(socket)
         say(socket)
         second = next_event(socket, "transcript")
         assert second["text"] == "Is unit A-302 available?" and second["request_id"] != final["request_id"]
@@ -179,7 +190,7 @@ def test_pcm_to_live_tool_to_audio_and_persisted_transcript(client, engine):
     assert [message["role"] for message in messages] == ["user", "assistant"]
 
 
-def test_pause_drops_audio_and_speech_onset_interrupts_previous_playback(client):
+def test_pause_and_reply_playback_both_drop_input_audio(client):
     with client.websocket_connect(PATH, headers=ORIGIN) as socket:
         start(socket)
         socket.send_json({"type": "pause"})
@@ -190,14 +201,36 @@ def test_pause_drops_audio_and_speech_onset_interrupts_previous_playback(client)
         say(socket)
         speech = next_event(socket, "speech")
         next_event(socket, "latency")
-        for _ in range(3):
-            socket.send_bytes(VOICED)
-        assert next_event(socket, "interrupted")["request_id"] == speech["request_id"]
-        for _ in range(8):
-            socket.send_bytes(VOICED)
-        for _ in range(END_SILENCE_FRAMES):
-            socket.send_bytes(QUIET)
+        say(socket, voice_frames=60)
+        socket.send_json({"type": "playback_done", "request_id": speech["request_id"]})
+        assert next_event(socket, "state")["status"] == "listening"
+        say(socket)
         assert next_event(socket, "turn")["turn"]["number"] == 2
+
+
+def test_low_confidence_and_isolated_words_do_not_reach_the_agent(client):
+    class UnreliableRecognition:
+        results = iter((Recognition("top", 0.98), Recognition("uncertain words", 0.33),
+                        Recognition("What is the rent at Cedar Court?", 0.97)))
+
+        async def transcribe(self, pcm):
+            return next(self.results)
+
+    client.app.state.voice = replace(client.app.state.voice, transcriber=UnreliableRecognition())
+    with client.websocket_connect(PATH, headers=ORIGIN) as socket:
+        conversation = start(socket)["conversation_id"]
+        for _ in range(2):
+            say(socket, voice_frames=52)
+            assert next_event(socket, "error")["code"] == "transcript_uncertain"
+        assert client.get(f"/api/v1/conversations/{conversation}/messages").json() == []
+        say(socket)
+        assert next_event(socket, "turn")["turn"]["action"]["name"] == "get_pricing"
+
+
+def test_diagnostic_text_omits_contacts_and_credentials():
+    assert diagnostic_text("What is the rent at Cedar Court?") == "What is the rent at Cedar Court?"
+    for text in ("someone@example.com", "my number is 0000", "this is the password", "example dot com"):
+        assert diagnostic_text(text) == "[redacted]"
 
 
 def test_resume_restores_history_and_rejects_wrong_credentials(client):
@@ -227,7 +260,7 @@ def test_recovers_from_transcription_and_synthesis_failures(client):
             self.attempts += 1
             if self.attempts == 1:
                 raise SpeechError("Test provider failure")
-            return "What is the rent at Cedar Court?"
+            return Recognition("What is the rent at Cedar Court?")
 
     class FailedSynthesis:
         async def synthesize(self, text):
@@ -253,7 +286,7 @@ def test_voice_booking_requires_explicit_confirmation_and_replays_same_receipt(c
 
     class ScriptedSpeech:
         async def transcribe(self, pcm):
-            return next(phrases)
+            return Recognition(next(phrases))
 
     client.app.state.voice = replace(client.app.state.voice, transcriber=ScriptedSpeech())
     with client.websocket_connect(PATH) as socket:
@@ -261,8 +294,10 @@ def test_voice_booking_requires_explicit_confirmation_and_replays_same_receipt(c
         say(socket)
         pending = next_event(socket, "turn")["turn"]
         assert pending["appointment"] is None and pending["pending_confirmation"]
+        finish_reply(socket)
         say(socket)
         assert next_event(socket, "turn")["turn"]["appointment"] is None
+        finish_reply(socket)
         event = {"type": "confirm_viewing", "request_id": str(uuid4()),
                  "confirmation_id": pending["pending_confirmation"]["id"]}
         socket.send_json(event)
@@ -279,14 +314,17 @@ def test_cloud_speech_adapters_use_expected_transports():
                 assert request.url.path == "/v1/listen"
                 assert request.headers["authorization"] == "Token test-key"
                 assert request.content.startswith(b"RIFF") and request.url.params["model"] == "nova-3"
-                return Response(200, json={"results": {"channels": [{"alternatives": [{"transcript": "hello"}]}]}})
+                return Response(200, json={"results": {"channels": [{"alternatives": [{
+                    "transcript": "hello", "confidence": 0.92, "words": [{"confidence": 0.88}],
+                }]}]}})
             assert request.url.path == "/v1/text-to-speech/example"
             assert request.headers["xi-api-key"] == "test-key"
             assert json.loads(request.content)["text"] == "hello"
             return Response(200, content=b"fake-mp3")
 
         async with AsyncClient(transport=MockTransport(respond)) as client:
-            assert await DeepgramTranscriber(client, "test-key", "nova-3").transcribe(VOICED) == "hello"
+            recognition = await DeepgramTranscriber(client, "test-key", "nova-3").transcribe(VOICED)
+            assert recognition == Recognition("hello", 0.88, 0.88)
             result = await ElevenLabsSynthesizer(client, "test-key", "example", "eleven_flash_v2_5").synthesize("hello")
             assert (result.mime_type, result.audio) == ("audio/mpeg", b"fake-mp3")
 

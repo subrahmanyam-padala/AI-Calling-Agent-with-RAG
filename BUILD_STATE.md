@@ -1,5 +1,12 @@
 # Build state
 
+## Local speech accuracy update · December 14, 2026
+
+- Reproduced recognition substitutions with complete audio, premature endpointing on one-second pauses, and microphone streaming during reply playback. Edge used a 48 kHz microphone track and correctly emitted 16 kHz mono PCM16. The original “top” and “joke” were processed as finalized turns.
+- Docker now defaults to Faster-Whisper `base.en` on CPU. Vosk remains selectable. The call displays drafts separately, validates final confidence, waits 1.3 seconds before ending an utterance, and holds the microphone during reply playback and the echo delay.
+- On 14 clean synthetic Indian English clips, word error fell from 10.5% to 2.6%. Exact transcripts and typed-versus-voice intent and reply agreement were 13/14. All eight paused fixtures stayed in one turn. The [investigation and manual procedure](docs/voice-accuracy.md) record the measurements and remaining errors.
+- All 101 backend tests passed with actual local recognition enabled. The production frontend built and all three Playwright tests passed against Docker, including the microphone mute and no-frames-during-playback assertions. Hosted CI verification is pending publication.
+
 ## Voice, routing, and retrieval update · December 13, 2026
 
 - Reproduced the fixed Cedar Court transcript with two different input WAVs. Both returned the same sentence at the mock transcriber, before intent classification. Docker Compose now builds and loads the offline Indian English model by default. Mock mode requires an explicit setting, and model initialization failures disable calls with a reason while the API remains available.

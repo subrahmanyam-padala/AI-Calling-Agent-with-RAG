@@ -112,7 +112,7 @@ docker compose exec -T api python -m backend.app.db.seed
 docker compose exec -T api python -m backend.app.knowledge.seed
 ```
 
-Open `http://127.0.0.1:8080` for calling and `http://127.0.0.1:8080/admin` for management. Sign in with the password from your local `.env`. Docker builds with the offline Indian English Vosk model. The first knowledge seed downloads the public BGE embedding model into the persistent model cache. The other containers wait for Alembic to finish and for the API to become healthy. Stop the local stack with `docker compose stop`.
+Open `http://127.0.0.1:8080` for calling and `http://127.0.0.1:8080/admin` for management. Sign in with the password from your local `.env`. Docker builds with local Faster-Whisper and Vosk models and uses Faster-Whisper by default. The first knowledge seed downloads the public BGE embedding model into the persistent model cache. The other containers wait for Alembic to finish and for the API to become healthy. Stop the local stack with `docker compose stop`. [Speech accuracy results and manual checks](docs/voice-accuracy.md)
 
 ### Native development and tests
 
@@ -161,11 +161,15 @@ For a native PostgreSQL install, make pgvector available on the server and use s
 | `AGENT_ROUTER` | `local` uses deterministic English routing. Set it to `gemini` to enable the Gemini intent classifier with local recovery. |
 | `AGENT_KNOWLEDGE_TIMEOUT_SECONDS` | Maximum time the text turn waits for its knowledge tool. Defaults to `15` seconds. |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | API key required when either provider is configured for Gemini, and optional model override. Defaults to `gemini-3.1-flash-lite`. |
-| `VOICE_STT_PROVIDER` | Docker Compose defaults to `vosk`. A native API defaults to `disabled` until you select a provider. Set `mock` explicitly for an automated test or a labelled demo with a fixed rent question. `deepgram` sends each completed utterance to Deepgram. |
+| `VOICE_STT_PROVIDER` | Docker Compose defaults to `faster_whisper`. A native API defaults to `disabled` until you select a provider. `vosk` is a lighter offline option. Set `mock` explicitly for automated tests or the labelled demo. `deepgram` sends each completed utterance to Deepgram. |
 | `VOICE_TTS_PROVIDER` | `browser` uses a local device voice, `mock` plays a short test tone, and `elevenlabs` requests synthesized MP3. Defaults to `browser`. |
 | `VOICE_TTS_LANGUAGE` | Optional locale for browser speech, such as `en-IN`. The browser uses an installed local voice for that locale. |
 | `VOICE_ALLOWED_ORIGINS` | Comma-separated WebSocket origins. Defaults to the localhost and 127.0.0.1 Vite origins on port 5173. |
 | `VOICE_VOSK_MODEL` | Path to a custom Vosk model. Docker ships the Indian English model under `/opt/vosk`. Native Vosk defaults to `.model-cache/vosk-model-small-en-us-0.15`. |
+| `VOICE_WHISPER_MODEL` | Local Faster-Whisper model directory. Docker bundles `base.en` under `/opt/whisper`. Native Faster-Whisper defaults to `.model-cache/faster-whisper-base.en`. |
+| `VOICE_WHISPER_CPU_THREADS` | Number of threads for CPU inference. Defaults to 4. |
+| `VOICE_MIN_CONFIDENCE` | Minimum aggregate provider confidence for a final transcript. Defaults to 0.68. |
+| `VOICE_LOG_TRANSCRIPT_TEXT` | Defaults to `false`. Enable text diagnostics only for synthetic or consented debug calls. Standard diagnostics log recognition metadata and confidence. |
 | `DEEPGRAM_LANGUAGE` | Transcription locale for Deepgram. Defaults to `en`. Nova-3 also supports `en-IN`. |
 | `DEEPGRAM_API_KEY`, `DEEPGRAM_MODEL` | Deepgram API key and optional model override. Defaults to `nova-3`. |
 | `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_ID`, `ELEVENLABS_MODEL` | ElevenLabs API key, voice ID, and optional model override. Defaults to `eleven_flash_v2_5`. |
@@ -271,26 +275,26 @@ Invoke-RestMethod $agentTurnUrl -Method Post -Headers $adminHeaders -WebSession 
 
 ## Browser voice
 
-The microphone uses an AudioWorklet and a secure browser context such as localhost. PCM input is mono, signed 16-bit little-endian at 16 kHz, in 20 ms WebSocket frames of 640 bytes. The turn detector estimates quiet background noise, starts after 60 ms of sustained sound, allows an 800 ms pause, and caps an utterance at 15 seconds. If browser backpressure drops audio, the detector discards the rest of that utterance and asks the caller to repeat it. Vosk draft text is displayed separately. Only the finalized transcript reaches the agent and is stored, with one request ID per detected utterance. Deepgram's current adapter transcribes completed utterances. [AudioWorklet](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorklet) · [Vosk recognition API](https://github.com/alphacep/vosk-api/blob/master/python/vosk/transcriber/transcriber.py)
+The microphone uses an AudioWorklet in a secure browser context such as localhost. Web Audio resamples the device stream to 16 kHz and the worklet emits 20 ms frames of mono, signed 16-bit little-endian PCM. The turn detector estimates quiet background noise, waits for 1.3 seconds of silence, and asks for a shorter or repeated question when audio is cut off. Draft results appear separately from the finalized transcript. Only a finalized transcript that passes confidence and completeness checks reaches the agent. Deepgram's current adapter transcribes completed utterances. [AudioWorklet](https://developer.mozilla.org/en-US/docs/Web/API/AudioWorklet) · [Vosk recognition API](https://github.com/alphacep/vosk-api/blob/master/python/vosk/transcriber/transcriber.py)
 
-The first socket message is `start` with `consent: true`, `consent_version`, and `provider_profile` from `/voice/config`. The server replies with a session ID and a reconnect token. A reconnect resends both credentials and restores up to 60 messages and the active proposal. Call control messages include `pause`, `resume`, and `end`. Select **Confirm appointment** or **Confirm cancellation** to send the current proposal ID and authorize that action. A speech onset interrupts current playback and suppresses audio from an earlier reply still being generated.
+The first socket message is `start` with consent, provider profile, and capture format. The server replies with a session ID and a reconnect token. A reconnect restores up to 60 messages and the active proposal. Select **Confirm appointment** or **Confirm cancellation** to authorize the current proposal. During playback the browser mutes microphone capture, and the server ignores microphone frames until the browser acknowledges playback completion. Use **Interrupt reply** to stop playback and resume speaking after the short echo delay.
 
 PostgreSQL stores consent, transcripts, replies, and summaries. The app keeps raw audio in memory while handling it. The console names any configured external processors before asking for consent. The reconnect token stays in the open tab's memory, so a full page reload starts a new call. The session guard is local to one API process.
 
 ### Real speech without provider credentials
 
-The Docker image downloads and verifies the Indian English model during build. Remove an older `VOICE_STT_PROVIDER=mock` override to use this default. For Indian English replies, add the following to `.env` and run `docker compose up --build -d --wait`.
+The first Docker build downloads the pinned public models. Remove an older `VOICE_STT_PROVIDER=mock` or `VOICE_STT_PROVIDER=vosk` override to use Faster-Whisper by default. For Indian English replies, add the following to `.env` and run `docker compose up --build -d --wait`.
 
 ```dotenv
 VOICE_TTS_PROVIDER=browser
 VOICE_TTS_LANGUAGE=en-IN
 ```
 
-Install an English (India) text-to-speech voice on your device if the browser asks for one. Windows offers Microsoft Heera and Ravi. The selected locale controls how replies sound, and the recognition model transcribes spoken English. [Vosk models](https://alphacephei.com/vosk/models) · [Windows voices](https://support.microsoft.com/en-gb/accessibility/windows/narrator/appendix-a-supported-languages-and-voices)
+Install an English (India) text-to-speech voice on your device if the browser asks for one. Windows offers Microsoft Heera and Ravi. To build a smaller Vosk-only image, set `VOICE_STT_PROVIDER=vosk` and `INSTALL_FASTER_WHISPER=false` before rebuilding. [Faster-Whisper](https://github.com/SYSTRAN/faster-whisper) · [Vosk models](https://alphacephei.com/vosk/models) · [Windows voices](https://support.microsoft.com/en-gb/accessibility/windows/narrator/appendix-a-supported-languages-and-voices)
 
 #### Native development
 
-From the repository root, install Vosk and download the published English model once. Set the provider before starting Uvicorn. A local OS speech voice is required for browser synthesis. [Vosk models](https://alphacephei.com/vosk/models)
+For native Faster-Whisper, install `backend/requirements-voice-whisper.txt` and point `VOICE_WHISPER_MODEL` at the local model. Set `VOICE_STT_PROVIDER=faster_whisper` before starting Uvicorn. The commands below show the native Vosk alternative. [Vosk models](https://alphacephei.com/vosk/models)
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r backend/requirements-voice-local.txt

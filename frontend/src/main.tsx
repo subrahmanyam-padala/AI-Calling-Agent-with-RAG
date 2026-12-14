@@ -6,7 +6,7 @@ import './styles.css'
 
 const phaseLabels: Record<Phase, string> = {
   idle: 'Ready to call', connecting: 'Connecting', listening: 'Listening', speech_detected: 'Hearing you',
-  transcribing: 'Transcribing', working: 'Checking your request', speaking: 'Agent speaking', paused: 'Paused',
+  transcribing: 'Transcribing', working: 'Checking your request', speaking: 'Agent speaking · mic muted', paused: 'Paused',
   reconnecting: 'Reconnecting', ending: 'Ending call', ended: 'Call ended',
 }
 
@@ -76,8 +76,8 @@ function App() {
     <main>
       <header className="topbar">
         <div className="brand"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span>Real Estate Voice Agent</div>
-        <div className="voice-nav">{config && <span className="mode">{config.stt_provider === 'mock' ? 'Mock microphone mode' :
-          config.stt_provider === 'disabled' ? 'Voice disabled' : `${config.stt_provider === 'vosk' ? 'Offline' : 'Deepgram'} transcription`}</span>}
+        <div className="voice-nav">{config && <span className="mode" title={config.stt_model ?? undefined}>{config.stt_provider === 'mock' ? 'Mock microphone mode' :
+          config.stt_provider === 'disabled' ? 'Voice disabled' : `${config.stt_provider === 'deepgram' ? 'Deepgram' : 'Offline'} transcription`}</span>}
           <a href="/admin">Administrator</a></div>
       </header>
 
@@ -105,6 +105,7 @@ function App() {
           )}
           <div className="controls">
             {ready ? <button className="primary" onClick={start} disabled={!consent || !config?.enabled}>Start call</button> : <>
+              {phase === 'speaking' && <button className="secondary" onClick={() => client.current?.interruptReply()}>Interrupt reply</button>}
               <button className="secondary" disabled={!active} onClick={() => client.current?.setPaused(phase !== 'paused')}>
                 {phase === 'paused' ? 'Resume' : 'Pause'}
               </button>
@@ -130,7 +131,7 @@ function App() {
           <div className="transcript-content" role="log" aria-label="Live transcript" aria-live="polite">
             {lines.length === 0 && !preview && <div className="empty"><span className="empty-mark" aria-hidden="true">···</span><p>Speech and replies will appear here once the call starts.</p></div>}
             {lines.map(line => <article key={line.id} className={`message ${line.role}`}>
-              <h3>{line.role === 'user' ? 'You' : 'Agent'}</h3>
+              <h3>{line.role === 'user' ? 'You · final transcript' : 'Agent'}</h3>
               <p>{line.content}</p>
               {line.citations?.map((source, index) => <span className="source" key={`${source.chunk_id}:${index}`}>
                 {source.filename}{source.page ? ` · page ${source.page}` : ''}
