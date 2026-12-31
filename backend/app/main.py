@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from typing import Literal
 
 from fastapi import APIRouter, Depends, FastAPI
@@ -58,7 +58,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.rates = RateLimits()
         app.state.sessions = sessionmaker(engine, expire_on_commit=False)
         embeddings = BgeEmbeddings(settings.rag_model_cache)
-        app.state.knowledge = make_knowledge_service(settings, embeddings)
+        resources = ExitStack()
+        llm = None
+        if "gemini" in (settings.agent_router, settings.rag_answer_provider) and settings.gemini_api_key:
+            key = settings.gemini_api_key.get_secret_value()
+            client = resources.enter_context(GeminiLlm.open_client(key))
+            llm = GeminiLlm(key, settings.gemini_model, client)
+        app.state.knowledge = make_knowledge_service(settings, embeddings, llm)
         tools = AgentTools(app.state.knowledge, engine, settings.agent_knowledge_timeout_seconds)
 
         def prepare_knowledge() -> None:
@@ -76,10 +82,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except (DBAPIError, ApiError) as exc:
                 app.state.embedding_ready = False
                 logger.warning("knowledge_init_failed", extra={"fields": {"error_type": type(exc).__name__}})
-            llm = None
-            if settings.agent_router == "gemini" and settings.gemini_api_key:
-                llm = GeminiLlm(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
-            app.state.agent = ConversationAgent(tools, llm, SemanticRouter(embeddings))
+            router = llm if settings.agent_router == "gemini" else None
+            app.state.agent = ConversationAgent(tools, router, SemanticRouter(embeddings))
             async with AsyncClient(timeout=8) as client:
                 stt, tts = speech_providers(settings, client)
                 stt_model = {
@@ -116,6 +120,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await retention
         finally:
             tools.close()
+            resources.close()
             engine.dispose()
 
     app = FastAPI(title="AI Calling Agent Business API", version="1.0.0", lifespan=lifespan)

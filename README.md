@@ -2,7 +2,7 @@
 
 Real-estate teams answer the same policy questions repeatedly while keeping rent, inventory, and viewing availability current. This application answers those questions in a browser call and checks the live catalog before presenting prices or booking a viewing. A management dashboard gives staff access to the documents, inventory, appointments, call transcripts, and outcomes behind each answer.
 
-[Watch the recorded demo](docs/media/demo.webm) · [Set up locally](#local-setup-with-powershell-and-docker-desktop) · [Read the evaluation](#release-evaluation)
+[Watch the recorded demo](docs/media/demo.webm) · [Set up locally](#local-setup-with-powershell-and-docker-desktop) · [Test your microphone](#manual-voice-check) · [Release validation](docs/PROJECT_TEST_REPORT.md#13-release-validation)
 
 The screen recording uses two synthetic microphone questions, real offline Vosk recognition, device-local speech, pgvector retrieval, and the live pricing tool. The recording is silent, with the actual questions, replies, and citations shown in the browser transcript.
 
@@ -42,6 +42,8 @@ flowchart LR
 FastAPI runs the business services, knowledge engine, and text agent in one backend process. Live inventory and appointment results come from PostgreSQL. The knowledge engine provides cited evidence for policies and FAQs. The agent routes each request to the appropriate source and checks customer confirmation before it creates an appointment.
 
 The browser streams microphone frames to a voice session. The session detects utterance boundaries, transcribes completed utterances, and forwards the text to the agent. Replies are spoken in the browser or played from a server-generated clip. Select **Interrupt reply** to stop playback. The browser mutes the microphone during speech and waits 300 ms before resuming capture.
+
+Docker uses local Faster-Whisper `base.en` for final speech and `small.en` for selected uncertain utterances. Two final workers serve independent calls. Short questions skip preview inference. The knowledge service searches PostgreSQL for every question and reuses up to 128 document excerpt vectors for ranking. Local answers use cited excerpts. When configured, Gemini routing and evidence selection share an API client for the app lifetime. Tool authorization stays in the backend.
 
 ## Layout
 
@@ -105,11 +107,14 @@ DATABASE_URL=postgresql+psycopg://calling_agent:${moduleDbPassword}@127.0.0.1:55
 TEST_DATABASE_URL=postgresql+psycopg://calling_agent:${moduleDbPassword}@127.0.0.1:55432/calling_agent_test
 ADMIN_PASSWORD=$moduleAdminPassword
 LOG_LEVEL=INFO
+VOICE_TTS_LANGUAGE=en-IN
 "@ | Set-Content -Encoding ascii .env
 
 docker compose up --build -d --wait
 docker compose exec -T api python -m backend.app.db.seed
 docker compose exec -T api python -m backend.app.knowledge.seed
+Invoke-RestMethod http://127.0.0.1:8080/health/ready
+Invoke-RestMethod http://127.0.0.1:8080/api/v1/voice/config
 ```
 
 Open `http://127.0.0.1:8080` for calling and `http://127.0.0.1:8080/admin` for management. Sign in with the password from your local `.env`. Docker builds with local Faster-Whisper and Vosk models and uses Faster-Whisper by default. The first knowledge seed downloads the public BGE embedding model into the persistent model cache. An empty index returns immediately. On restart with indexed documents, the API warms the model before readiness. Check `/health/live` and `/health/ready` on the web port for JSON status. Stop the local stack with `docker compose stop`. [Speech accuracy results and manual checks](docs/voice-accuracy.md)
@@ -315,6 +320,13 @@ $env:VOICE_TTS_PROVIDER = 'browser'
 
 In **Mock microphone mode**, any detected utterance becomes “What is the rent at Cedar Court?” Use `VOICE_STT_PROVIDER=mock` explicitly to enable this mode. Use `VOICE_TTS_PROVIDER=mock` to test audio clips without an OS voice. Real speech-provider errors appear in the call UI. The API can continue serving text while an offline model fails its initialization check. For cloud adapters, supply the relevant keys through the API environment or `.env`. [Deepgram languages](https://developers.deepgram.com/docs/models-languages-overview) · [ElevenLabs text to speech](https://elevenlabs.io/docs/api-reference/text-to-speech/convert)
 
+### Manual voice check
+
+1. Set `VOICE_TTS_LANGUAGE=en-IN`, install a local English (India) voice and start the Docker stack. Check that the voice configuration shows an enabled recognizer, browser playback and `en-IN`.
+2. Open `http://127.0.0.1:8080`, allow microphone access, accept the disclosure and select **Start call**. Ask “What is the rent at Cedar Court?” Compare the final transcript with your words. Listen for the property name, unit numbers and rupee amounts.
+3. Ask “Is unit A-302 available?” and “Are pets allowed at Cedar Court?” Pause briefly mid-sentence and repeat once with normal room noise. Check that each request gets one relevant reply and that the policy answer cites a document.
+4. Use speakers and check for an echo turn. Select **Interrupt reply**, wait for **Listening**, ask a follow-up and end the call. Record any transcription or pronunciation errors, the displayed latency and whether the summary matches the conversation.
+
 ### Voice tests and timing
 
 Start the API with both voice providers set to `mock`, seed the isolated demo catalog, then run Vite or the Compose stack. From `frontend/`, run `npm.cmd run build` and `npm.cmd run test:e2e`. Set `VOICE_TEST_ADMIN_PASSWORD` in the test shell to the running test server's administrator password to enable the management test. Set `VOICE_UI_URL` to `http://127.0.0.1:8080` to test Compose. Set `VOICE_BROWSER_CHANNEL=msedge` to use installed Microsoft Edge, or install Chromium with `npm.cmd exec playwright install chromium`. [Playwright browser options](https://playwright.dev/docs/browsers)
@@ -359,21 +371,15 @@ The following results come from the seeded PostgreSQL and pgvector test database
 | Confirmed viewing created and found by the appointment tool | 3/3 |
 | Failure recovery | 1/1 appointment lookup scenario, 2/2 timeout or invalid knowledge-tool cases, and 1/1 speech test covering transcription and synthesis failures |
 
-The recorded call produced these two real offline observations. They include cold Vosk loading in the first question and exclude endpointing silence and browser audio startup. The live dashboard reports server latency percentiles for whatever calls have actually been collected.
-
-| Spoken question | Transcription | Agent | Server total |
-| --- | ---: | ---: | ---: |
-| Standard deposit | 2,793.60 ms | 812.87 ms | 3,607.83 ms |
-| Cedar Court rent | 1,579.34 ms | 135.73 ms | 1,718.36 ms |
+The 31 December 2026 release validation passed **224 checks** with zero failures or skips. Five checks remain blocked. The results include 126 Python tests, seven browser tests, 52 live scenarios and 39 offline speech cases. All 16 clean stress questions were recognized exactly. Three simultaneous-call trials returned the rent turn in 1.33–1.53 s and the viewing turn in 1.32–1.53 s. A separate Edge call measured 2.96 s from the last voiced frame to playback. These timings reflect the local test host. [Release test report](docs/PROJECT_TEST_REPORT.md#13-release-validation)
 
 Run the [evaluation fixture](backend/tests/test_release_evaluation.py) with `python -m pytest -q -s backend/tests/test_release_evaluation.py backend/tests/test_knowledge.py::test_knowledge_evaluation`. The [GitHub Actions workflow](.github/workflows/ci.yml) runs backend tests, validates migrations, builds the frontend, and runs the browser integration suite. See [BUILD_STATE.md](BUILD_STATE.md) for the executed local checks and results.
-
-Local verification passed 97 backend tests and all three browser scenarios against the packaged Docker Compose stack with offline recognition and Indian English playback.
 
 ## Known limitations and future improvements
 
 - The included knowledge set and routing fixtures cover a small English real-estate corpus. OCR, multilingual evaluation, and retrieval quality on larger corpora remain follow-up work.
-- Browser speech requires a local device voice. Vosk can take several seconds to load its model. The headless browser tests use a synthetic microphone WAV. Live cloud speech and Gemini accounts still need provider-level verification.
+- Browser speech requires an installed local voice. The synthetic microphone tests verified `en-IN` playback. Physical microphone input and human pronunciation checks remain open. Gemini, Deepgram and ElevenLabs require credentials for live validation.
+- A second recognition pass adds latency. Noise may prompt a repeat, and a paused sample still produced a word substitution. The concurrent tests covered two callers on one API process.
 - Administration uses one configured role. WebSocket ownership and rate limiting run in one process. A multi-instance deployment would need shared rate limits and session coordination. Individual staff accounts and broader audit and backup workflows are follow-up work.
 - The human support workflow queues and resolves tickets inside the dashboard. Telephony and external support notifications are future integrations.
 

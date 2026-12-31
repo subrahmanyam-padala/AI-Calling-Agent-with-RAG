@@ -1,5 +1,7 @@
+from collections import OrderedDict
 from hashlib import sha256
 from math import isfinite
+from threading import Lock
 from uuid import UUID
 
 from sqlalchemy import func, literal_column, select
@@ -25,6 +27,29 @@ class KnowledgeService:
         self._settings = settings
         self._embeddings = embeddings
         self._llm = llm
+        self._excerpt_vectors: OrderedDict[bytes, list[float]] = OrderedDict()
+        self._excerpt_lock = Lock()
+
+    def _embed_excerpts(self, excerpts: list[str]) -> list[list[float]]:
+        # Cache only vectors for retrieved document text. Every request still
+        # searches the current index and validates its own citations.
+        keys = [sha256(text.encode()).digest() for text in excerpts]
+        with self._excerpt_lock:
+            cached = {key: self._excerpt_vectors[key] for key in keys if key in self._excerpt_vectors}
+            for key in cached:
+                self._excerpt_vectors.move_to_end(key)
+        missing = {key: text for key, text in zip(keys, excerpts, strict=True) if key not in cached}
+        if missing:
+            vectors = self._embeddings.passages(list(missing.values()))
+            for vector in vectors:
+                _validate_vector(vector)
+            fresh = dict(zip(missing, vectors, strict=True))
+            cached.update(fresh)
+            with self._excerpt_lock:
+                self._excerpt_vectors.update(fresh)
+                while len(self._excerpt_vectors) > 128:
+                    self._excerpt_vectors.popitem(last=False)
+        return [cached[key] for key in keys]
 
     def ingest(self, session: Session, filename: str, data: bytes) -> IngestResult:
         filename, content_type = upload_metadata(filename, data)
@@ -82,7 +107,7 @@ class KnowledgeService:
         vector = self._embeddings.query(canonical_query(question))
         _validate_vector(vector)
         matches = self._search(session, question, vector, 12)
-        candidates = rank_evidence(question, vector, matches, self._embeddings, self._settings.rag_min_similarity)
+        candidates = rank_evidence(question, vector, matches, self._embed_excerpts, self._settings.rag_min_similarity)
         try:
             selected = select_evidence(question, candidates, self._llm)
         except LlmError as exc:
@@ -137,9 +162,12 @@ class KnowledgeService:
         ]
 
 
-def make_knowledge_service(settings: Settings, embeddings: Embeddings | None = None) -> KnowledgeService:
-    llm = None
-    if settings.rag_answer_provider == "gemini" and settings.gemini_api_key:
+def make_knowledge_service(
+    settings: Settings, embeddings: Embeddings | None = None, llm: StructuredLlm | None = None
+) -> KnowledgeService:
+    if settings.rag_answer_provider != "gemini":
+        llm = None
+    elif llm is None and settings.gemini_api_key:
         llm = GeminiLlm(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
     return KnowledgeService(settings, embeddings or BgeEmbeddings(settings.rag_model_cache), llm)
 

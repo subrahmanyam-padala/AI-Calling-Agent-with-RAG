@@ -31,9 +31,18 @@ test('interrupting a reply resumes input once and ignores duplicate playback', a
     }
     const synthesis = window.speechSynthesis
     let starts = 0
-    synthesis.speak = phrase => {
+    const started = () => {
       document.documentElement.setAttribute('data-starts', String(++starts))
       document.documentElement.setAttribute('data-muted', String(!microphone.enabled))
+    }
+    // CI uses a server-generated mock clip. Keep it playing until interruption
+    // just as the browser speech double does.
+    HTMLMediaElement.prototype.play = async function () {
+      started()
+      this.dispatchEvent(new Event('playing'))
+    }
+    synthesis.speak = phrase => {
+      started()
       phrase.dispatchEvent(new Event('start'))
     }
   })

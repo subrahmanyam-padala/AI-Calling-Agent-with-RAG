@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Protocol, TypeVar
 
 from google import genai
@@ -18,16 +19,23 @@ class StructuredLlm(Protocol):
 
 
 class GeminiLlm:
-    def __init__(self, api_key: str, model: str) -> None:
+    def __init__(self, api_key: str, model: str, client: genai.Client | None = None) -> None:
         self._api_key = api_key
         self._model = model
+        self._client = client
+
+    @staticmethod
+    def open_client(api_key: str) -> genai.Client:
+        return genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=12_000, retry_options=types.HttpRetryOptions(attempts=1)),
+        )
 
     def generate(self, system_instruction: str, prompt: str, response_type: type[Model]) -> Model:
         try:
-            with genai.Client(
-                api_key=self._api_key,
-                http_options=types.HttpOptions(timeout=12_000, retry_options=types.HttpRetryOptions(attempts=1)),
-            ) as client:
+            # The application owns its pooled client. Standalone callers still
+            # get a short-lived client with the same timeout and retry policy.
+            with (nullcontext(self._client) if self._client else self.open_client(self._api_key)) as client:
                 response = client.models.generate_content(
                     model=self._model,
                     contents=prompt,

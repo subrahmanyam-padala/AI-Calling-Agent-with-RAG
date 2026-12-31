@@ -320,6 +320,32 @@ def test_review_agreement_requires_matching_words_and_respects_minimum_confidenc
     assert not primary.with_review(Recognition(primary.text, 0.55, 0.24)).corroborated
 
 
+def test_high_confidence_question_skips_redundant_review_and_short_preview():
+    class Model:
+        calls = 0
+
+        def transcribe(self, samples, **options):
+            self.calls += 1
+            scores = [0.94, 0.98, 0.99, 0.96, 0.54, 0.95]
+            words = [SimpleNamespace(probability=p) for p in scores]
+            return [SimpleNamespace(text="What is the price at home?", words=words)], None
+
+    provider = FasterWhisperTranscriber(Path("primary"), 2, Path("review"))
+    provider._model = Model()
+    provider._review._model = Model()
+
+    async def run():
+        assert await provider.preview(VOICED * 100) == ""
+        assert provider._model.calls == 0
+        await provider.preview(VOICED * 150)
+        assert provider._model.calls == 1
+        result = await provider.transcribe(VOICED)
+        assert provider._model.calls == 2 and provider._review._model.calls == 0
+        assert rejection_reason(result, 6, 2000, 0.68) is None
+
+    asyncio.run(run())
+
+
 def test_resume_restores_history_and_rejects_wrong_credentials(client):
     with client.websocket_connect(PATH) as socket:
         session = start(socket)
@@ -337,6 +363,19 @@ def test_resume_restores_history_and_rejects_wrong_credentials(client):
         next_event(socket, "ended")
     with client.websocket_connect(PATH) as socket:
         assert start(socket, **credentials)["code"] == "call_ended"
+
+
+def test_active_calls_reject_cross_session_tokens_and_duplicate_connections(client):
+    with client.websocket_connect(PATH) as first, client.websocket_connect(PATH) as second:
+        a, b = start(first), start(second)
+        assert a["conversation_id"] != b["conversation_id"]
+        with client.websocket_connect(PATH) as other:
+            assert start(other, conversation_id=a["conversation_id"], resume_token=b["resume_token"])["code"] == "resume_denied"
+        with client.websocket_connect(PATH) as duplicate:
+            assert start(duplicate, conversation_id=a["conversation_id"], resume_token=a["resume_token"])["code"] == "call_busy"
+        say(first)
+        assert next_event(first, "turn")["turn"]["conversation_id"] == a["conversation_id"]
+        assert client.get(f"/api/v1/conversations/{b['conversation_id']}/messages").json() == []
 
 
 def test_recovers_from_transcription_and_synthesis_failures(client):

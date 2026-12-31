@@ -1,12 +1,13 @@
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import ceil
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from backend.app.core.llm import StructuredLlm
-from backend.app.knowledge.embeddings import Embeddings, cosine_similarity
+from backend.app.knowledge.embeddings import cosine_similarity
 from backend.app.knowledge.schemas import SearchHit
 
 _ANSWER_PROMPT = (
@@ -90,7 +91,8 @@ def _excerpts(content: str):
 
 
 def rank_evidence(
-    question: str, vector: list[float], matches: list[SearchHit], embeddings: Embeddings, minimum: float
+    question: str, vector: list[float], matches: list[SearchHit],
+    embed_excerpts: Callable[[list[str]], list[list[float]]], minimum: float,
 ) -> list[Evidence]:
     terms = search_terms(question)
     if not terms:
@@ -118,7 +120,7 @@ def rank_evidence(
     candidates = candidates[:40]
     if not candidates:
         return []
-    vectors = embeddings.passages([item.excerpt for item, _ in candidates])
+    vectors = embed_excerpts([item.excerpt for item, _ in candidates])
     scored = []
     for (evidence, overlap), item_vector in zip(candidates, vectors, strict=True):
         similarity = cosine_similarity(vector, item_vector)

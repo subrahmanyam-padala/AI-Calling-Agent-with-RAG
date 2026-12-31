@@ -437,3 +437,75 @@ $env:VOICE_WHISPER_REVIEW_MODEL = (Resolve-Path '.model-cache/faster-whisper-sma
 ### Remaining validation
 
 The environment and local configuration files had no credentials for Gemini, Deepgram or ElevenLabs. Three cloud checks remain blocked. Mocked SDK and transport checks cover the local integration boundaries. The physical microphone and human pronunciation checks still require the procedure in section 10. The browser uses a simulated microphone and an installed system voice. The test scope covers one API process and two simultaneous callers. Larger deployments require separate capacity measurements.
+
+## 13. Release validation
+
+**31 December 2026** · Baseline `de298be` · Windows, Docker Desktop Linux engine, PostgreSQL with pgvector, one API process and Microsoft Edge. The working tree was clean at the start. The previous 220 passing cases and five blocked checks are the comparison point. This section supersedes the earlier release assessment.
+
+### Architecture and startup
+
+The React console streams mono 16 kHz PCM over a WebSocket through Nginx to FastAPI. The voice session detects endpoints and validates finalized speech. LangGraph routes turns to live inventory, appointments, escalation or cited knowledge. The knowledge service combines BGE embeddings with PostgreSQL text search and reranks excerpts. The database stores turns, consent, summaries and timings. The browser speaks the reply using the selected local voice. Local routing and answer selection require no cloud credentials.
+
+From the repository root, set the database and administrator credentials in a local `.env` using the [PowerShell setup](../README.md#local-setup-with-powershell-and-docker-desktop). Set `VOICE_TTS_LANGUAGE=en-IN` for Indian English. Keep the original database password on existing volumes. For a fresh local stack run the following.
+
+```powershell
+docker compose up -d --build --wait
+docker compose exec -T api python -m backend.app.db.seed
+docker compose exec -T api python -m backend.app.knowledge.seed
+Invoke-RestMethod http://127.0.0.1:8080/health/ready
+Invoke-RestMethod http://127.0.0.1:8080/api/v1/voice/config
+```
+
+Open `http://127.0.0.1:8080` for calls and `http://127.0.0.1:8080/admin` for management. The model downloads require network access during the first build and index initialization. The release run used isolated Compose projects and separate test data. The fresh empty-store probe returned zero matches and an evidence fallback in 59 ms. The seeded test project retained four sample documents. The browser runtime used `faster_whisper`, local routing and retrieval, and browser speech.
+
+### Performance investigation
+
+The previous 16.3 s response occurred on the rent side of a concurrent pair. The server recorded 16.1 s of transcription and 56 ms of agent execution. A fresh pre-change run of the same pair took 6,611 ms for rent and 2,413 ms for viewing. A separate rent question took 8,237 ms, including 7,856 ms of transcription and 248 ms of agent work. Host load affects the absolute times.
+
+With the primary decoder alone, the rent clip had mean word confidence 0.887 and a weakest word of 0.542. The browser fixture scored 0.872 and 0.520. Both correctly recognized the question, but the old rule sent both through the larger model. Review now focuses on weak openings, very weak individual words and lower overall confidence. This preserves a second pass for the earlier merged-word and substitution cases. Short utterances under three seconds skip preview inference so a cancelled preview is less likely to compete for a worker. The 1.3 s endpoint, acceptance threshold and original browser deadlines remain in place.
+
+The one-second pause in a synthetic question still produced “department” for “apartment” during profiling. A separate test with a shorter internal silence filter retained that substitution. The release kept the original silence settings. The remaining error is an acoustic ambiguity, and there is no keyword replacement.
+
+| Local HTTP benchmark | Before | After |
+|---|---:|---:|
+| Median retrieval, seven requests | 40.2 ms | 37.9 ms |
+| Median answer, seven requests | 82.1 ms | 45.7 ms |
+
+Each series used the same weekends question against the seeded index. The service now reuses up to 128 excerpt vectors by content digest. Every request still searches the live index and constructs new citations. A regression checked that deleting the source removes the answer and that a replacement document changes both the answer and its citation. The optional Gemini paths share a client for the application lifetime. Mocked checks covered SDK behavior and client cleanup. Cloud latency remains unmeasured. Browser playback now avoids cancelling the system synthesizer when idle or playing a server clip.
+
+### Security and isolation
+
+The tracked-file scan covered 111 files and found no matches for the checked credential patterns. The local environment files, model cache and deployment secrets are ignored by Git. The API keeps access credentials in secret settings, requires administrator authentication for protected HTTP routes and checks consent and origin on browser sockets. Diagnostic transcript logging defaults to off. The loopback configuration is for local use. The HTTPS deployment requires the secrets overlay, a trusted TLS proxy, secure cookies and explicit allowed origins.
+
+The 27 typed scenarios passed, including six simultaneous follow-ups in two conversations with four turns each. The 24-turn history contained 48 messages. Cross-session resume tokens and duplicate active connections were rejected. The instruction override created neither an appointment nor a support ticket. A direct support request still queued a ticket. Tests also covered stale confirmations, unauthorized tool calls, injected documents, malformed inputs and provider errors. All 19 knowledge scenarios passed with 12/12 relevant sources at rank one and 7/7 unsupported prompts declined.
+
+### Voice and browser retest
+
+The live runner sent the same synthetic rent and viewing recordings over independent WebSockets. Each session received exactly one matching first turn. The three warm trials ran after the offline benchmarks finished. Times include streaming the buffered frames and waiting for the first turn. They exclude browser playback.
+
+| Trial | Single rent, STT | Single rent, agent | Concurrent rent | Concurrent viewing |
+|---|---:|---:|---:|---:|
+| 1 | 1,222 ms | 43 ms | 1,332 ms | 1,316 ms |
+| 2 | 1,212 ms | 38 ms | 1,533 ms | 1,527 ms |
+| 3 | 1,080 ms | 27 ms | 1,352 ms | 1,348 ms |
+
+The median concurrent rent time was **1.35 s**. These are three observations on a single machine. The reduction combines fewer redundant decodes with different host load. The offline stress run passed all 39 cases. The 16 complete clean questions were exact and accepted. Four of 12 noisy samples produced correct accepted text and eight prompted retries. Both incorrect noisy rent transcripts were withheld. The four short samples, four unfinished phrases and three silence or noise controls produced no accepted turns.
+
+The complete Edge suite passed in 31.1 s with the original 17 s transcript deadline. A separate instrumented browser call measured **2.96 s** from the last voiced frame to playback, including 456 ms of browser synthesis startup. The earlier instrumented run took 13.87 s. Edge selected Microsoft Heera for `en-IN`, displayed one transcript and one price reply, sent zero microphone frames during playback and resumed capture after interruption. The interruption test also passed with the CI mock audio clip. All speech input was synthetic.
+
+### Release results and scope
+
+| Group | Passed | Failed | Blocked | Skipped |
+|---|---:|---:|---:|---:|
+| Python regression suite | 126 | 0 | 0 | 0 |
+| Edge and Playwright | 7 | 0 | 0 | 0 |
+| Live application scenarios | 52 | 0 | 0 | 0 |
+| Offline speech stress cases | 39 | 0 | 0 | 0 |
+| External providers and physical checks | 0 | 0 | 5 | 0 |
+| **Total** | **224** | **0** | **5** | **0** |
+
+The full Python suite ran in 205.34 s with the original assertions and real 22-clip recognition test enabled. Four new cases cover unnecessary decoding, excerpt reuse after document changes, Gemini client lifecycle and active-session isolation. Repeated timing probes and the additional mock browser run count once per scenario. The TypeScript build, host and container `pip check`, full npm audit and Git whitespace check passed. The npm audit reported zero advisories. Python package consistency checks do not establish vulnerability coverage.
+
+The release changes are in `backend/app/voice/providers.py`, `backend/app/core/llm.py`, `backend/app/main.py`, `backend/app/knowledge/evidence.py`, `backend/app/knowledge/service.py`, `frontend/src/voice.ts`, `frontend/tests/audit.spec.ts`, `backend/tests/test_voice.py`, `backend/tests/test_knowledge.py`, `README.md` and this report. No dependencies or schema changes were required.
+
+**Readiness — Functional with Minor Issues.** Ready for a controlled local release with the tested single-process configuration. The five outstanding checks are live Gemini, Deepgram and ElevenLabs integrations, a physical microphone trial and human evaluation of Indian English pronunciation. No cloud credentials were available. Use the [manual voice check](../README.md#manual-voice-check) on the target device. Occasional word substitutions, longer review passes, device voice availability and capacity beyond two simultaneous callers remain limitations. The tested sample corpus and single-process session guard limit what these results establish for a wider deployment.

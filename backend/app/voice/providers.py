@@ -141,8 +141,9 @@ class FasterWhisperTranscriber:
         return await asyncio.to_thread(self._recognize, pcm, partial=False)
 
     async def preview(self, pcm: bytes) -> str:
-        # Limit extra decoding to two snapshots in the beginning of a longer utterance.
-        if not 2 <= len(pcm) / (2 * SAMPLE_RATE) < 4:
+        # A short question usually ends before a preview could be displayed.
+        # Reserve the decoder for final speech unless the caller keeps speaking.
+        if not 3 <= len(pcm) / (2 * SAMPLE_RATE) < 4:
             return ""
         # A buffered burst may already contain the endpoint. Let the socket
         # cancel stale previews before they occupy a non-cancellable CPU worker.
@@ -168,11 +169,12 @@ class FasterWhisperTranscriber:
             text = " ".join(segment.text.strip() for segment in decoded)
             probabilities = [word.probability for segment in decoded for word in (segment.words or ())]
             result = Recognition.from_words(text, probabilities)
-            # Check a weak onset or an isolated uncertain word in an otherwise
-            # intelligible utterance. The second decoder receives only audio.
+            # A weak onset can merge words. An isolated moderate score within
+            # an otherwise confident sentence does not warrant a second pass.
             if (self._review is not None and len(probabilities) >= 3 and result.confidence is not None
                     and result.confidence >= 0.68 and result.weakest_word is not None
-                    and result.weakest_word < 0.60):
+                    and result.weakest_word < 0.60
+                    and (probabilities[0] < 0.60 or result.weakest_word < 0.50 or result.confidence < 0.85)):
                 # The primary admission slot remains held throughout the review.
                 # The review model has its own two workers and needs no extra lock.
                 return result.with_review(self._review._recognize(pcm, partial=False))

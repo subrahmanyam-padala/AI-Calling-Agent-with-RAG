@@ -347,13 +347,14 @@ export class BrowserCall {
     this.clearVoiceWait()
     window.clearTimeout(this.echoTimer)
     window.clearTimeout(this.playbackWatchdog)
-    if (this.playbackId) this.echoBlockedUntil = performance.now() + ECHO_DRAIN_MS
+    const wasPlaying = this.playbackId !== undefined
+    if (wasPlaying) this.echoBlockedUntil = performance.now() + ECHO_DRAIN_MS
     this.playbackId = undefined
+    if (wasPlaying && !this.player) window.speechSynthesis?.cancel()
     this.player?.pause()
     this.player = undefined
     if (this.playbackUrl) URL.revokeObjectURL(this.playbackUrl)
     this.playbackUrl = undefined
-    window.speechSynthesis?.cancel()
   }
 
   private finishPlayback(requestId: string, error?: string) {

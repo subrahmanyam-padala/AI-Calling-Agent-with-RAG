@@ -116,6 +116,27 @@ def test_gemini_sdk_sends_structured_request_without_tools(monkeypatch):
     assert llm.generate("Select source IDs.", '{"excerpts":[]}', EvidenceSelection).ids == [0]
 
 
+def test_router_and_evidence_share_one_gemini_client(knowledge_settings, monkeypatch):
+    events = []
+
+    class Client:
+        def __enter__(self):
+            events.append("open")
+            return self
+
+        def __exit__(self, *args):
+            events.append("close")
+
+    monkeypatch.setattr(GeminiLlm, "open_client", staticmethod(lambda key: Client()))
+    settings = knowledge_settings.model_copy(update={
+        "agent_router": "gemini", "rag_answer_provider": "gemini", "gemini_api_key": SecretStr("fixture-key"),
+    })
+    with TestClient(create_app(settings)) as app:
+        assert events == ["open"]
+        assert app.app.state.knowledge._llm._client is not None
+    assert events == ["open", "close"]
+
+
 @pytest.mark.parametrize(("filename", "data", "status", "code"), [
     ("policy.csv", b"unit,price", 415, "unsupported_document"),
     ("policy.txt", b"\xff\xfe", 422, "invalid_encoding"),
@@ -180,6 +201,30 @@ def test_missing_evidence_returns_a_fallback(rag_client):
     assert response.status_code == 200
     assert response.json()["status"] == "insufficient_evidence"
     assert response.json()["citations"] == []
+
+
+def test_repeated_answers_reuse_only_excerpt_vectors(rag_client, embeddings, monkeypatch):
+    data = b"The standard security deposit is one month of base rent."
+    document = upload(rag_client, "pricing.txt", data).json()
+    calls = []
+    original = embeddings.passages
+
+    def count(texts):
+        calls.append(texts)
+        return original(texts)
+
+    monkeypatch.setattr(embeddings, "passages", count)
+    question = {"question": "How much is the standard security deposit?"}
+    first = rag_client.post(f"{KNOWLEDGE_PATH}/answer", json=question).json()
+    assert first["status"] == "answered"
+    assert rag_client.post(f"{KNOWLEDGE_PATH}/answer", json=question).json() == first
+    assert len(calls) == 1
+    assert rag_client.delete("/api/v1/admin/documents/" + document["document_id"]).status_code == 204
+    assert rag_client.post(f"{KNOWLEDGE_PATH}/answer", json=question).json()["status"] == "insufficient_evidence"
+    replacement = upload(rag_client, "pricing.txt", data.replace(b"one month", b"two months")).json()
+    second = rag_client.post(f"{KNOWLEDGE_PATH}/answer", json=question).json()
+    assert "two months" in second["answer"]
+    assert second["citations"][0]["document_id"] == replacement["document_id"]
 
 
 def test_empty_index_skips_model_and_answer_provider(rag_client, embeddings, monkeypatch):
