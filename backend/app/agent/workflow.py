@@ -11,7 +11,10 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from backend.app.agent.catalog import named_properties, remember, resolve_target, search_filters
-from backend.app.agent.routing import SemanticRouter, appointment_reference, booking_fields_from_text, classify, has_booking_fields
+from backend.app.agent.routing import (
+    SemanticRouter, appointment_reference, booking_fields_from_text, classify, has_booking_fields,
+    normalize_words, wants_pricing_and_availability,
+)
 from backend.app.agent.schemas import (
     BookingFields, CancellationProposal, ConversationMemory, Intent, ToolAction, TurnOutcome, TurnRequest, ViewingProposal,
 )
@@ -65,7 +68,9 @@ def build_workflow(tools: AgentTools, llm: StructuredLlm | None, semantic: Seman
 
     def execute(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         memory = state["memory"]
-        outcome, action = tools.execute(state["call"], runtime.context.db, runtime.context.conversation_id, memory)
+        outcome, action = tools.execute(
+            state["call"], runtime.context.db, runtime.context.conversation_id, memory, state["request"]
+        )
         if action.name == Intent.SCHEDULE:
             if outcome.appointment is not None:
                 memory.appointment_id = outcome.appointment.id
@@ -110,7 +115,10 @@ def _prepare_call(
             if target.property is None:
                 return TurnOutcome(reply="Which property or unit would you like me to check?")
             remember(memory, target)
-            return ToolCall(intent, PropertyArguments(property_id=target.property.id, unit_id=memory.unit_id))
+            return ToolCall(intent, PropertyArguments(
+                property_id=target.property.id, unit_id=memory.unit_id,
+                include_pricing=intent == Intent.AVAILABILITY and wants_pricing_and_availability(request.message),
+            ))
         case Intent.COMPARISON:
             matches = named_properties(db, request.message)
             if len(matches) != 2:
@@ -162,6 +170,8 @@ def _prepare_call(
         case Intent.ESCALATE:
             return ToolCall(intent)
         case Intent.GREETING:
+            if normalize_words(request.message).startswith(("thanks", "thank you")):
+                return TurnOutcome(reply="You're welcome! I'm happy to help with any other property questions.")
             return TurnOutcome(reply="Hello! How can I help you with a property or viewing today?")
         case Intent.OUT_OF_DOMAIN:
             return TurnOutcome(reply="I can help with real-estate questions about listings, rent, policies, and viewings. What would you like to check?")

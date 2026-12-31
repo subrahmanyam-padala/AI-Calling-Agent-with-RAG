@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from threading import BoundedSemaphore
 from time import perf_counter
 from uuid import UUID
@@ -10,7 +11,10 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
-from backend.app.agent.schemas import ConversationMemory, Intent, SupportDetails, ToolAction, TurnOutcome
+from backend.app.agent.routing import direct_support_request, has_booking_fields
+from backend.app.agent.schemas import (
+    CancellationProposal, ConversationMemory, Intent, SupportDetails, ToolAction, TurnOutcome, TurnRequest, ViewingProposal,
+)
 from backend.app.appointments.schemas import AppointmentCreate
 from backend.app.appointments.service import cancel_appointment, get_appointment, schedule_appointment
 from backend.app.core.errors import ApiError
@@ -27,6 +31,7 @@ class PropertyArguments(BaseModel):
 
     property_id: UUID
     unit_id: UUID | None = None
+    include_pricing: bool = False
 
 
 class AppointmentArguments(BaseModel):
@@ -65,12 +70,13 @@ class AgentTools:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def execute(
-        self, call: ToolCall, db: Session, conversation_id: UUID, memory: ConversationMemory
+        self, call: ToolCall, db: Session, conversation_id: UUID, memory: ConversationMemory, request: TurnRequest
     ) -> tuple[TurnOutcome, ToolAction]:
         started = perf_counter()
         status = "success"
         error_code = None
         try:
+            _authorize(call, request, memory)
             with db.begin_nested():
                 outcome = self._run(call, db, conversation_id, memory)
             if call.name == Intent.KNOWLEDGE and not outcome.citations:
@@ -178,14 +184,43 @@ class AgentTools:
             return Answer.model_validate(self.knowledge.answer(db, question))
 
 
+def _authorize(call: ToolCall, request: TurnRequest, memory: ConversationMemory) -> None:
+    # Authorize against the original turn and server-side proposal, independent
+    # of the graph's chosen tool and any model output.
+    if call.name == Intent.ESCALATE:
+        if call.arguments is not None or not direct_support_request(request.message):
+            raise ApiError(403, "tool_denied", "Please request human support directly.")
+    elif call.name in {Intent.SCHEDULE, Intent.CANCELLATION}:
+        proposal = memory.proposal
+        if (proposal is None or proposal.expires_at <= datetime.now(UTC) or request.confirmation_id != proposal.id
+                or request.message.casefold().rstrip(".!") != "confirm"
+                or request.property_id or request.appointment_id or has_booking_fields(request)):
+            raise ApiError(403, "tool_denied", "Please confirm the current proposal.")
+        if call.name == Intent.CANCELLATION:
+            args = AppointmentArguments.model_validate(call.arguments)
+            if isinstance(proposal, CancellationProposal) and args.appointment_id == proposal.appointment_id:
+                return
+        elif isinstance(proposal, ViewingProposal) and memory.draft:
+            args = AppointmentCreate.model_validate(call.arguments)
+            if (args.unit_id == proposal.unit_id and args.starts_at == proposal.starts_at
+                    and args.ends_at == proposal.ends_at and args.customer.email == memory.draft.email
+                    and args.customer.name == memory.draft.name):
+                return
+        raise ApiError(403, "tool_denied", "The requested action does not match the current proposal.")
+
+
 def _property_outcome(db: Session, intent: Intent, args: PropertyArguments) -> TurnOutcome:
     property_ = get_property(db, args.property_id)
-    if intent == Intent.PRICING:
+    outcome = TurnOutcome(reply="")
+    if intent == Intent.PRICING or args.include_pricing:
         details = PropertyDetails.model_validate(property_)
         units = [unit for unit in details.units if args.unit_id is None or unit.id == args.unit_id]
         prices = "\n".join(f"Unit {unit.unit_number} rents for {unit.currency} {unit.monthly_rent:,.2f} per month." for unit in units)
         reply = f"Current rents at {details.name}.\n{prices}" if prices else f"No unit prices are listed for {details.name}."
-        return TurnOutcome(reply=reply, pricing=details.model_copy(update={"units": units}))
+        outcome.reply = reply
+        outcome.pricing = details.model_copy(update={"units": units})
+        if intent == Intent.PRICING:
+            return outcome
 
     availability = get_availability(db, args.property_id)
     units = [unit for unit in availability.units if args.unit_id is None or unit.id == args.unit_id]
@@ -199,7 +234,9 @@ def _property_outcome(db: Session, intent: Intent, args: PropertyArguments) -> T
             status = unit.status.value if unit.status else "availability unknown"
         statuses.append(f"Unit {unit.unit_number} is {status}." if unit.status else f"Availability is unknown for unit {unit.unit_number}.")
     reply = (f"Live availability at {property_.name}.\n" + "\n".join(statuses)) if statuses else f"No units are listed for {property_.name}."
-    return TurnOutcome(reply=reply, availability=availability.model_copy(update={"units": units}))
+    outcome.reply = f"{outcome.reply}\n{reply}" if outcome.reply else reply
+    outcome.availability = availability.model_copy(update={"units": units})
+    return outcome
 
 
 def _compare_properties(db: Session, property_ids: tuple[UUID, UUID]) -> TurnOutcome:

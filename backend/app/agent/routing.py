@@ -10,13 +10,22 @@ from backend.app.agent.schemas import BookingFields, CancellationProposal, Conve
 from backend.app.core.llm import LlmError, StructuredLlm
 from backend.app.core.errors import ApiError
 from backend.app.knowledge.embeddings import Embeddings, cosine_similarity
-from backend.app.knowledge.evidence import canonical_query
+from backend.app.knowledge.evidence import canonical_query, contains_instructions
 
 _CONFIRM = {"confirm", "confirm booking", "yes", "yes confirm", "yes book it", "book it"}
 _DECLINE = {"no", "decline", "cancel draft", "cancel proposal", "do not book"}
 _LIVE_INTENTS = {Intent.AVAILABILITY, Intent.PRICING, Intent.APPOINTMENT, Intent.COMPARISON}
 _MUTATIONS = {Intent.CONFIRM, Intent.DECLINE, Intent.SCHEDULE, Intent.CANCELLATION, Intent.ESCALATE}
 _FOLLOWUP_INTENTS = {Intent.PROPERTY, Intent.PRICING, Intent.AVAILABILITY, Intent.KNOWLEDGE, Intent.APPOINTMENT}
+_SUPPORT_REQUEST = re.compile(
+    r"(?:please )?(?:(?:can|could|would) you )?"
+    r"(?:(?:connect|transfer) me to |(?:i (?:want|need|would like|d like) to )?(?:speak|talk) (?:to|with) "
+    r"|escalate(?: this)? to |i (?:want|need) )?"
+    r"(?:a |an |the )?(?:human(?: support| agent| representative)?|live agent|representative|person|support)"
+    r"(?: please| now)?"
+)
+_AVAILABILITY = re.compile(r"\b(?:available|availability|vacan(?:t|cy|cies)|open units|move in)\b")
+_PRICING = re.compile(r"\b(?:rents?|rental price|monthly rate|per month|prices?|pricing)\b")
 _EXAMPLES = {
     Intent.PROPERTY: ("Tell me more about this residential building and its location.",),
     Intent.PRICING: ("What is the monthly rate for the apartment?", "What would I pay per month to live there?"),
@@ -89,21 +98,36 @@ def normalize_words(message: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", message.casefold()))
 
 
+def direct_support_request(message: str) -> bool:
+    # Only a complete, unquoted request can authorize a ticket. A mention in
+    # another request, a quotation or a hypothetical is insufficient.
+    return not re.search(r"""["“”‘’`]|(?<!\w)'|'(?!\w)""", message) and bool(
+        _SUPPORT_REQUEST.fullmatch(normalize_words(message))
+    )
+
+
+def wants_pricing_and_availability(message: str) -> bool:
+    words = normalize_words(message)
+    return bool(_PRICING.search(words) and _AVAILABILITY.search(words))
+
+
 def classify_local(message: str) -> Intent:
+    if contains_instructions(message):
+        return Intent.OUT_OF_DOMAIN
     words = normalize_words(canonical_query(message))
     if words in _CONFIRM:
         return Intent.CONFIRM
     if words in _DECLINE:
         return Intent.DECLINE
-    if words in {"hi", "hello", "hey", "hi there", "hello there", "good morning", "good afternoon",
-                 "good evening", "thanks", "thank you"}:
+    if re.fullmatch(
+        r"(?:(?:hi|hello|hey)(?: there)?|good (?:morning|afternoon|evening))(?: how are you(?: doing)?)?"
+        r"|how are you(?: doing)?|(?:thanks|thank you)(?: so much)?(?: for (?:your |the )?(?:help|assistance|time))?",
+        words,
+    ):
         return Intent.GREETING
     if words == "help" or re.search(r"\b(?:don t|do not|never)\b.{0,30}\b(?:escalate|transfer|connect|book|schedule|cancel)\b", words):
         return Intent.HELP
-    if words in {"human", "human support", "representative", "live agent"} or re.search(
-        r"\b(?:speak|talk|connect|transfer|escalate|want|need)\b.{0,40}\b(?:human|person|representative|support)\b",
-        words,
-    ) and not words.startswith(("how ", "when ", "what ")):
+    if direct_support_request(message):
         return Intent.ESCALATE
     if re.search(r"\b(?:compare|comparison|versus|vs|difference between|which is cheaper)\b", words):
         return Intent.COMPARISON
@@ -124,9 +148,12 @@ def classify_local(message: str) -> Intent:
         r"\b(?:property|properties|listings?|apartments?|rentals?|homes?)\b", words
     ):
         return Intent.SEARCH
-    if re.search(r"\b(?:available|availability|vacan(?:t|cy|cies)|open units|move in)\b", words):
+    last_word = words.rpartition(" ")[2]
+    if _AVAILABILITY.search(words) or (
+        len(last_word) >= 4 and "available".startswith(last_word) and unit_label(message)
+    ):
         return Intent.AVAILABILITY
-    if re.search(r"\b(?:rents?|rental price|monthly rate|per month|prices?|pricing)\b", words):
+    if _PRICING.search(words):
         return Intent.PRICING
     if re.search(r"\b(?:about|details of|information on|describe)\s+(?!it\b|that\b|there\b)\w", words):
         return Intent.PROPERTY
@@ -139,6 +166,8 @@ def classify(
     request: TurnRequest, memory: ConversationMemory, llm: StructuredLlm | None, semantic: SemanticRouter | None,
 ) -> tuple[Intent, bool]:
     local = classify_local(request.message)
+    if contains_instructions(request.message):
+        return Intent.OUT_OF_DOMAIN, False
     if local in _MUTATIONS or local == Intent.GREETING:
         return local, False
     if request.appointment_id:

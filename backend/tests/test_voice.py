@@ -3,7 +3,10 @@ import base64
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from struct import pack
+from threading import Barrier
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,8 +19,11 @@ from backend.app.db.models import VoiceSession
 from backend.app.main import create_app
 from backend.app.voice.audio import END_SILENCE_FRAMES, FRAME_BYTES, FRAME_SAMPLES, TurnDetector
 from backend.app.voice.protocol import CONSENT_VERSION
-from backend.app.voice.providers import DeepgramTranscriber, ElevenLabsSynthesizer, MockSynthesizer, SpeechError, VoskTranscriber
-from backend.app.voice.recognition import Recognition, diagnostic_text
+from backend.app.voice.providers import (
+    DeepgramTranscriber, ElevenLabsSynthesizer, FasterWhisperTranscriber, MockSynthesizer, RecognizerBusy,
+    SpeechError, VoskTranscriber,
+)
+from backend.app.voice.recognition import Recognition, diagnostic_text, rejection_reason
 
 PATH = "/api/v1/voice/ws"
 ORIGIN = {"origin": "http://127.0.0.1:5173"}
@@ -231,6 +237,87 @@ def test_diagnostic_text_omits_contacts_and_credentials():
     assert diagnostic_text("What is the rent at Cedar Court?") == "What is the rent at Cedar Court?"
     for text in ("someone@example.com", "my number is 0000", "this is the password", "example dot com"):
         assert diagnostic_text(text) == "[redacted]"
+
+
+@pytest.mark.parametrize("review", [False, True])
+def test_two_final_decodes_are_isolated_and_slots_are_released(review):
+    barrier = Barrier(2, timeout=5)
+
+    class Model:
+        def transcribe(self, samples, **options):
+            barrier.wait()
+            text = "Hello" if samples[0] == 0 else "Good morning"
+            scores = [0.47, 0.96, 0.98] if review else []
+            return [SimpleNamespace(text=text, words=[SimpleNamespace(probability=p) for p in scores])], None
+
+    provider = FasterWhisperTranscriber(Path("unused"), 2, Path("review") if review else None)
+    provider._model = Model()
+    if provider._review:
+        provider._review._model = Model()
+
+    async def run():
+        for _ in range(2):
+            results = await asyncio.gather(provider.transcribe(QUIET), provider.transcribe(VOICED))
+            assert [r.text for r in results] == ["Hello", "Good morning"]
+
+    asyncio.run(run())
+
+
+def test_incomplete_speech_and_busy_recognizer_never_create_turns(client):
+    class SpeechSequence:
+        results = iter([Recognition("I would like to.", 0.97), Recognition("A question", 0.78, 0.39)])
+
+        async def transcribe(self, pcm):
+            result = next(self.results, None)
+            if result is None:
+                raise RecognizerBusy()
+            return result
+
+    client.app.state.voice = replace(client.app.state.voice, transcriber=SpeechSequence())
+    with client.websocket_connect(PATH) as socket:
+        conversation = start(socket)["conversation_id"]
+        for code in ["transcript_uncertain", "transcript_uncertain", "voice_busy"]:
+            say(socket)
+            assert next_event(socket, "error")["code"] == code
+        assert client.get(f"/api/v1/conversations/{conversation}/messages").json() == []
+
+
+def test_review_only_runs_for_uncertain_words_and_never_for_previews():
+    class Model:
+        def __init__(self, probabilities):
+            self.calls = 0
+            self.probabilities = probabilities
+
+        def transcribe(self, samples, **options):
+            self.calls += 1
+            words = [SimpleNamespace(probability=value) for value in self.probabilities] if options["word_timestamps"] else []
+            return [SimpleNamespace(text="A spoken property question", words=words)], None
+
+    provider = FasterWhisperTranscriber(Path("primary"), 2, Path("review"))
+    provider._model = Model([0.45, 0.91, 0.92, 0.96])
+    provider._review._model = Model([0.9, 0.91, 0.92, 0.96])
+
+    async def run():
+        await provider.preview(VOICED * 110)
+        assert provider._review._model.calls == 0
+        result = await provider.transcribe(VOICED)
+        assert result.weakest_word == 0.9 and provider._review._model.calls == 1
+        provider._model.probabilities[0] = 0.9
+        await provider.transcribe(VOICED)
+        assert provider._review._model.calls == 1
+
+    asyncio.run(run())
+
+
+def test_review_agreement_requires_matching_words_and_respects_minimum_confidence():
+    primary = Recognition("Can I visit tomorrow?", 0.79, 0.25)
+    agreed = primary.with_review(Recognition("Can I visit tomorrow.", 0.78, 0.24))
+    assert agreed.corroborated
+    assert rejection_reason(agreed, 4, 1200, 0.68) is None
+    assert rejection_reason(agreed, 4, 1200, 0.85) == "low_confidence"
+    disputed = primary.with_review(Recognition("Can I visit today?", 0.78, 0.24))
+    assert rejection_reason(disputed, 4, 1200, 0.68) == "low_confidence"
+    assert not primary.with_review(Recognition(primary.text, 0.55, 0.24)).corroborated
 
 
 def test_resume_restores_history_and_rejects_wrong_credentials(client):

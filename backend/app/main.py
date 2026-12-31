@@ -9,7 +9,7 @@ from httpx2 import AsyncClient
 from psycopg.errors import UndefinedTable
 from pydantic import BaseModel
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import DBAPIError, OperationalError, ProgrammingError
 from sqlalchemy.orm import sessionmaker
 from starlette.exceptions import HTTPException
 
@@ -60,7 +60,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         embeddings = BgeEmbeddings(settings.rag_model_cache)
         app.state.knowledge = make_knowledge_service(settings, embeddings)
         tools = AgentTools(app.state.knowledge, engine, settings.agent_knowledge_timeout_seconds)
+
+        def prepare_knowledge() -> None:
+            with app.state.sessions() as db:
+                if not app.state.knowledge.has_content(db):
+                    return
+            embeddings.prepare()
+
         try:
+            # An empty index needs no model. Ingestion loads it before committing chunks.
+            # Keep liveness available for diagnosing a missing database or model.
+            app.state.embedding_ready = True
+            try:
+                await asyncio.to_thread(prepare_knowledge)
+            except (DBAPIError, ApiError) as exc:
+                app.state.embedding_ready = False
+                logger.warning("knowledge_init_failed", extra={"fields": {"error_type": type(exc).__name__}})
             llm = None
             if settings.agent_router == "gemini" and settings.gemini_api_key:
                 llm = GeminiLlm(settings.gemini_api_key.get_secret_value(), settings.gemini_model)
@@ -128,6 +143,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if isinstance(exc.orig, UndefinedTable):
                 raise ApiError(503, "database_not_migrated", "Apply the database migrations.") from exc
             raise
+        if not app.state.embedding_ready:
+            raise ApiError(503, "knowledge_not_ready", "Check the knowledge model and restart the service.")
         return HealthStatus(status="ready")
 
     api = APIRouter(prefix="/api/v1", responses={

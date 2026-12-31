@@ -182,6 +182,33 @@ def test_missing_evidence_returns_a_fallback(rag_client):
     assert response.json()["citations"] == []
 
 
+def test_empty_index_skips_model_and_answer_provider(rag_client, embeddings, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("An empty index must not load or run the embedding model")
+
+    monkeypatch.setattr(embeddings, "query", unexpected)
+    question = {"question": "What is the deposit?"}
+    assert rag_client.post(f"{KNOWLEDGE_PATH}/retrieve", json=question).json()["matches"] == []
+    assert rag_client.post(f"{KNOWLEDGE_PATH}/answer", json=question).json()["status"] == "insufficient_evidence"
+
+
+def test_populated_index_warms_before_readiness(rag_client, knowledge_settings, monkeypatch):
+    assert upload(rag_client, "pricing.txt", b"The security deposit is one month of base rent.").status_code == 201
+    calls = []
+    monkeypatch.setattr(BgeEmbeddings, "prepare", lambda self: calls.append("prepared"))
+    with TestClient(create_app(knowledge_settings)) as restarted:
+        assert calls == ["prepared"]
+        assert restarted.get("/health/ready").status_code == 200
+
+    def unavailable(self):
+        raise ApiError(503, "embedding_unavailable", "Model unavailable")
+
+    monkeypatch.setattr(BgeEmbeddings, "prepare", unavailable)
+    with TestClient(create_app(knowledge_settings)) as broken:
+        assert broken.get("/health/live").status_code == 200
+        assert broken.get("/health/ready").json()["error"]["code"] == "knowledge_not_ready"
+
+
 def test_pdf_retrieval_and_answer_share_the_correct_page_citation(rag_client):
     expected = "The bicycle storage room is open from 7 a.m. to 9 p.m. daily."
     ingested = upload(rag_client, "resident-guide.pdf", make_pdf("Package lockers are beside the lobby.", expected))

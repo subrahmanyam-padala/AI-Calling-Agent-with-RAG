@@ -64,12 +64,21 @@ class KnowledgeService:
             ])
             return _ingest_result(document, len(chunks), duplicate=False)
 
+    @staticmethod
+    def has_content(session: Session) -> bool:
+        with session.begin():
+            return session.scalar(select(KnowledgeChunk.id).limit(1)) is not None
+
     def retrieve(self, session: Session, question: str, top_k: int) -> list[SearchHit]:
+        if not self.has_content(session):
+            return []
         vector = self._embeddings.query(canonical_query(question))
         _validate_vector(vector)
         return self._search(session, question, vector, top_k)
 
     def answer(self, session: Session, question: str) -> Answer:
+        if not self.has_content(session):
+            return Answer(status="insufficient_evidence", answer=_FALLBACK)
         vector = self._embeddings.query(canonical_query(question))
         _validate_vector(vector)
         matches = self._search(session, question, vector, 12)

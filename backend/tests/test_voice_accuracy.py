@@ -19,7 +19,10 @@ def test_indian_english_fixtures_keep_mid_sentence_pauses_in_one_turn():
 @pytest.mark.skipif(not os.environ.get("VOICE_TEST_WHISPER_MODEL"), reason="Set VOICE_TEST_WHISPER_MODEL to the local model")
 def test_offline_recognizer_with_real_indian_english_fixture_audio():
     async def run():
-        recognizer = FasterWhisperTranscriber(Path(os.environ["VOICE_TEST_WHISPER_MODEL"]), cpu_threads=4)
+        review = os.environ.get("VOICE_WHISPER_REVIEW_MODEL")
+        recognizer = FasterWhisperTranscriber(
+            Path(os.environ["VOICE_TEST_WHISPER_MODEL"]), cpu_threads=4, review_model=Path(review) if review else None
+        )
         total_errors = 0
         total_words = 0
         paused_retries = 0

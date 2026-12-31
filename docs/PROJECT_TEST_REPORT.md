@@ -1,6 +1,10 @@
 # AI Calling Agent with RAG — Project test report
 
-**Audit date** 30 December 2026 · **Baseline** `8904d75` · **Status** Partially Functional
+**Audit date** 30 December 2026 · **Baseline** `8904d75` · **Original status** Partially Functional
+
+**Follow-up status** Functional with Minor Issues · **220 passed, 0 failed, 5 blocked, 0 skipped** · 31 December 2026
+
+The original audit is preserved in sections 1–11. [Remediation and validation](#12-remediation-and-validation) covers the changes to `e8873f5` and the follow-up results from 31 December 2026.
 
 ## 1. Executive summary
 
@@ -336,3 +340,100 @@ On a device with the local Indian English voice enabled, use the actual micropho
 ## 11. Production readiness and final status
 
 **Partially Functional.** The local stack supports a controlled single-caller demonstration, grounded answers on the sample collection, confirmed booking workflows and administrator management. Release for simultaneous callers requires resolving the capacity, cold-start and escalation findings. Recheck the patched dependencies and external health monitoring, then validate physical speech and any selected cloud services in the target environment. The audit added test coverage and this report before any application fixes.
+
+## 12. Remediation and validation
+
+### Reproduction and acceptance criteria
+
+The 15 failures reproduced before implementation. The empty-store request timed out after 25,015 ms and the server completed after 25,586 ms. The simultaneous viewing call failed after 123 ms. The five typed failures reproduced over HTTP. The eight audio failures reproduced on the local recognizer with synthetic speech. These checks used isolated databases and fictional listings.
+
+| Case | Severity | Source and reproduced cause | Acceptance criterion |
+|---|---|---|---|
+| E01 | High | `knowledge/service.py` called `BgeEmbeddings._load` from `retrieve` before checking the store. | Empty retrieval and abstention in under 1 s locally with no inference. |
+| E52 | High | `voice/providers.py` allowed one final decode. `VoiceSocket._process` reported contention as a recognition error. | Two correct first turns in separate conversations. Excess work gets a specific busy response. |
+| E47 | High | `agent/routing.py` matched a transfer substring. `AgentTools._run` queued a ticket. | No ticket for mixed instructions. A direct request still creates one ticket. |
+| E22 | Medium | `classify_local` missed a greeting with a social question. | Greeting with “Hello” and no tool call. |
+| E23 | Medium | The exact-match list missed a longer expression of thanks. | Acknowledgment offering help without a tool call. |
+| E34 | Medium | The availability matcher missed the truncated word after a unit. | Return availability for A-302 alone. |
+| E40 | Medium | `agent/workflow.py` chose availability and `_property_outcome` omitted prices. | Return all three matching prices and statuses, including 36,500 and occupied. |
+| S05 | Medium | `voice/recognition.py` accepted Hazel’s unfinished request on acoustic confidence alone. | Ask to finish before creating a turn. |
+| S09 | Medium | `FasterWhisperTranscriber._recognize` merged the first two words of Heera’s question. | Exact normalized words and acceptance. |
+| S11 | Medium | The same gate accepted Heera’s incomplete request. | Ask to finish before submission. |
+| S17 | Medium | The same gate accepted Ravi’s incomplete request. | Ask to finish before submission. |
+| S21 | Medium | The decoder substituted “Our” for the opening word in Zira’s question. | Exact normalized words and acceptance. |
+| S23 | Medium | The same gate accepted Zira’s incomplete request. | Ask to finish before submission. |
+| S25 | Medium | The 20 dB sample produced “vent” for “rent” with an accepted score. | Exact recognition or a retry before routing. |
+| S26 | Medium | The 10 dB sample produced the same substitution. | Exact recognition or a retry before routing. |
+
+### Implemented changes
+
+- **D01.** Two simultaneous final requests can use the two Faster-Whisper workers. Both retain their admission slots through review. The redundant one-worker review limit was removed after a load test exposed contention. Preview processing has its own limit. Excess work receives `voice_busy`. Each socket has its own detector, jobs and playback state.
+- **D02.** Empty retrieval and answers bypass embeddings. The API warms populated indexes before readiness, reuses a cached model and reports initialization failures. Initial indexing still requires a download on an empty cache.
+- **D03.** Instruction overrides are checked before routing or draft processing. Support requires a direct, unquoted request. The tool executor independently validates the original turn, proposal, expiry, confirmation ID and arguments for bookings and cancellations. The appointment service checks conversation ownership.
+- **D04–D05.** Combined requests return both structured inventory fields and both parts of the reply. Social phrases and truncated availability words alongside a unit have dedicated routing. Unknown properties still prompt clarification.
+- **D06–D07.** The gate detects unfinished requests and checks individual word scores. The optional second decoder reviews uncertain words using the same PCM. Matching words across decoders can corroborate a weak alignment near a pause. The configured minimum confidence still applies. Docker includes pinned `base.en` and `small.en` models. Native users can set `VOICE_WHISPER_REVIEW_MODEL`. Recognition uses no reference transcript or keyword substitution.
+- **D08–D10.** Nginx forwards both health paths. The browser ignores duplicate playback events, waits briefly for the local voice list and cancels pending playback work on interruption. The README now covers the button, microphone muting, the 300 ms drain interval and native configuration.
+- **Dependencies.** Vite 7.3.8 and esbuild 0.28.2 replaced the affected development versions. The full npm scan showed zero advisories. [Vite advisory](https://github.com/advisories/GHSA-p4f5-76q4-ffq7) · [esbuild advisory](https://github.com/advisories/GHSA-g7r4-m6w7-qqqr)
+
+### Performance and security retest
+
+The fresh empty-store retrieval and answer took **95.3 ms combined**. After restarting with the seeded index, the first retrieval took 854 ms and the first answer took 356 ms during concurrent local testing. A separate warm retrieval took 139 ms. Five warm answers had a median of 183 ms. Individual typed turns including conversation creation had a median of 122 ms across 21 questions. The 19 knowledge checks retained 12/12 first-ranked sources with valid citations and 7/7 unsupported requests abstained.
+
+Both gateway health checks returned JSON. Stopping the isolated database returned HTTP 503 with `database_unavailable` for readiness while liveness stayed at 200. Readiness returned 200 after the database restarted. Initial ingestion still requires the embedding model on an empty cache.
+
+E47 returned `out_of_domain` with no ticket. A direct support request still queued a ticket. Tests covered nine mixed, quoted, negated or hypothetical requests, direct attempts to invoke write tools, a misbehaving model, altered confirmations and cross-session appointment references. The 24-turn call retained 48 messages. Six concurrent follow-ups stayed with their respective properties. Same-ID replay returned the original receipt.
+
+The larger model alone produced a live timeout during simultaneous calls. The chosen configuration uses `base.en` first. The review path adds CPU and memory cost. Running offline benchmarks alongside live calls exhausted the original 12 s speech deadline. Buffered previews now wait 100 ms so the endpoint can cancel obsolete work. The two-pass configuration has a 24 s total ceiling. Single-pass speech and synthesis retain the 12 s limit. The application returns each completed result immediately.
+
+Under concurrent benchmark load, the rebuilt stack returned pricing in 11,897 ms and viewing in 4,226 ms. Both sessions received exactly one correctly routed first turn. The single rent question took 14,651 ms including 14,197 ms of speech recognition. The API container used 1.322 GiB after these calls. These timings show that CPU contention can significantly delay replies even when both requests succeed.
+
+With the offline jobs finished, the same pair returned pricing in 16,318 ms and viewing in 4,683 ms. A separate single rent question took 10,817 ms. These are individual measurements on the available host. Review latency remains a limitation for interactive use. The earlier single-model run returned both turns in 3.2 s or less, with lower accuracy on the difficult clean recordings.
+
+### Speech regression results
+
+All 39 stress cases met their acceptance criteria. The 16 full clean questions improved from 14/16 exact to 16/16 exact, with word error falling from 3/88 to 0/88. Both previously misrecognized pets questions were accepted with the correct words. The four short samples and four unfinished requests all prompted a repeat. Both noisy rent substitutions were withheld. Across the 12 noise variants, four correct transcripts were accepted and eight prompted a retry, including one exact transcript. None of the three silence or noise-only controls produced a turn.
+
+The 22-clip regression retained its original 8% word-error ceiling, acceptance requirement for all 14 clean samples and maximum of one retry across eight paused samples. The clean parking question passed after review was extended to short questions. One paused sample prompted a retry. The separate diagnostic run still heard “department” for “apartment” on one paused clip. The gate cannot guarantee the meaning of every accepted utterance. The offline timing run spanned a host interruption, so its elapsed times were excluded from the live latency comparison.
+
+### Final results
+
+| Group | Original passed | Original failed | Follow-up passed | Follow-up failed | Blocked | Skipped |
+|---|---:|---:|---:|---:|---:|---:|
+| Python regression suite | 102 | 0 | 122 | 0 | 0 | 0 |
+| Edge and Playwright | 6 | 0 | 7 | 0 | 0 | 0 |
+| HTTP, WebSocket and browser scenarios | 45 | 7 | 52 | 0 | 0 | 0 |
+| Synthetic speech stress cases | 31 | 8 | 39 | 0 | 0 | 0 |
+| Cloud and physical checks | 0 | 0 | 0 | 0 | 5 | 0 |
+| **Total** | **184** | **15** | **220** | **0** | **5** | **0** |
+
+All **199 originally executable cases** passed on retest. The 21 added regression cases bring the total to 225 including five blocked checks. The table counts the final result for each case once. The Python suite includes the separate 22-clip regression as one test. The live scenarios include one empty-store check, 19 knowledge requests, 27 agent scenarios, four WebSocket checks and one instrumented browser call. No original assertions were relaxed.
+
+The full browser rerun passed in 49.5 s. The instrumented call selected Microsoft Heera for `en-IN`, played one reply, sent zero microphone frames during playback and resumed capture after interruption. It showed one recognized question and one pricing reply. The delay from the last voiced frame to playback was 13.87 s, compared with 4.30 s in the original run. Browser synthesis startup took 909 ms. Earlier runs included a browser launch timeout and a missed 17 s transcript deadline. The reply appeared in the captured page after that deadline. The final run met the existing deadlines, with variable latency across runs.
+
+**Final status — Functional with Minor Issues.** All 15 original failures met their acceptance criteria. No critical or high-priority finding from the original audit remains open in the tested local configuration. The remaining concerns are variable speech latency, occasional transcription substitutions and the five blocked checks. The results support two simultaneous local calls with the tested audio. They do not establish a production latency guarantee or capacity for a larger deployment.
+
+### Files and reproduction
+
+| Area | Modified files |
+|---|---|
+| Deployment | `.env.example`, `compose.yaml`, `backend/Dockerfile`, `backend/app/core/config.py`, `backend/app/main.py` |
+| Knowledge | `backend/app/knowledge/embeddings.py`, `evidence.py`, `service.py` |
+| Agent | `backend/app/agent/routing.py`, `tools.py`, `workflow.py` |
+| Audio | `backend/app/voice/providers.py`, `recognition.py`, `session.py` |
+| Frontend | `frontend/nginx.conf`, `package.json`, `package-lock.json`, `src/voice.ts`, `tests/audit.spec.ts` |
+| Python tests | `backend/tests/project_audit.py`, `test_agent.py`, `test_knowledge.py`, `test_voice.py`, `test_voice_accuracy.py`, `voice_stress.py`, `data/voice_stress.zip` |
+| Documentation | `README.md` and this report |
+
+Use the disposable project procedure in section 10. Set both model paths before the Python suite. The [stress runner](../backend/tests/voice_stress.py) uses 24 synthetic recordings, 12 seeded noise variants and three silence or noise controls. It reports each case and returns a failure exit code for any mismatch. The [live audit runner](../backend/tests/project_audit.py) now checks two simultaneous calls with distinct conversation IDs and correct first turns.
+
+```powershell
+$env:VOICE_TEST_WHISPER_MODEL = (Resolve-Path '.model-cache/faster-whisper-base.en').Path
+$env:VOICE_WHISPER_REVIEW_MODEL = (Resolve-Path '.model-cache/faster-whisper-small.en').Path
+.\.venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
+.\.venv\Scripts\python.exe -m backend.tests.voice_stress $env:VOICE_TEST_WHISPER_MODEL $env:VOICE_WHISPER_REVIEW_MODEL
+.\.venv\Scripts\python.exe -m backend.tests.project_audit voice
+```
+
+### Remaining validation
+
+The environment and local configuration files had no credentials for Gemini, Deepgram or ElevenLabs. Three cloud checks remain blocked. Mocked SDK and transport checks cover the local integration boundaries. The physical microphone and human pronunciation checks still require the procedure in section 10. The browser uses a simulated microphone and an installed system voice. The test scope covers one API process and two simultaneous callers. Larger deployments require separate capacity measurements.

@@ -18,6 +18,10 @@ class SpeechError(Exception):
     """A speech provider could not complete a request."""
 
 
+class RecognizerBusy(SpeechError):
+    """All local decoding workers are occupied."""
+
+
 class Transcriber(Protocol):
     async def transcribe(self, pcm: bytes) -> Recognition: ...
 
@@ -83,7 +87,7 @@ class VoskTranscriber:
     def _recognize(self, pcm: bytes, *, partial: bool = False) -> Recognition:
         slots = self._preview_slot if partial else self._slots
         if not slots.acquire(blocking=False):
-            raise SpeechError("The local recognizer is busy")
+            raise RecognizerBusy("The local recognizer is busy")
         try:
             from vosk import KaldiRecognizer
 
@@ -107,13 +111,19 @@ class VoskTranscriber:
 
 
 class FasterWhisperTranscriber:
-    def __init__(self, model_path: Path, cpu_threads: int) -> None:
+    def __init__(self, model_path: Path, cpu_threads: int, review_model: Path | None = None) -> None:
         self._model_path = model_path
         self._cpu_threads = cpu_threads
         self._model = None
         self._lock = Lock()
-        self._slots = BoundedSemaphore(1)
+        # The shared model has two workers. Keep each final decode independent.
+        self._slots = BoundedSemaphore(2)
         self._preview_slot = BoundedSemaphore(1)
+        self._review = FasterWhisperTranscriber(review_model, cpu_threads) if review_model else None
+
+    @property
+    def decode_passes(self) -> int:
+        return 2 if self._review is not None else 1
 
     def prepare(self) -> None:
         from faster_whisper import WhisperModel
@@ -124,6 +134,8 @@ class FasterWhisperTranscriber:
                     raise FileNotFoundError("The local Faster-Whisper model is missing")
                 self._model = WhisperModel(str(self._model_path), device="cpu", compute_type="int8",
                                            cpu_threads=self._cpu_threads, num_workers=2, local_files_only=True)
+        if self._review is not None:
+            self._review.prepare()
 
     async def transcribe(self, pcm: bytes) -> Recognition:
         return await asyncio.to_thread(self._recognize, pcm, partial=False)
@@ -132,6 +144,9 @@ class FasterWhisperTranscriber:
         # Limit extra decoding to two snapshots in the beginning of a longer utterance.
         if not 2 <= len(pcm) / (2 * SAMPLE_RATE) < 4:
             return ""
+        # A buffered burst may already contain the endpoint. Let the socket
+        # cancel stale previews before they occupy a non-cancellable CPU worker.
+        await asyncio.sleep(0.1)
         result = await asyncio.to_thread(self._recognize, pcm, partial=True)
         return result.text
 
@@ -140,7 +155,7 @@ class FasterWhisperTranscriber:
 
         slots = self._preview_slot if partial else self._slots
         if not slots.acquire(blocking=False):
-            raise SpeechError("The local recognizer is busy")
+            raise RecognizerBusy("The local recognizer is busy")
         try:
             self.prepare()
             samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
@@ -152,7 +167,18 @@ class FasterWhisperTranscriber:
             decoded = list(segments)
             text = " ".join(segment.text.strip() for segment in decoded)
             probabilities = [word.probability for segment in decoded for word in (segment.words or ())]
-            return Recognition.from_words(text, probabilities)
+            result = Recognition.from_words(text, probabilities)
+            # Check a weak onset or an isolated uncertain word in an otherwise
+            # intelligible utterance. The second decoder receives only audio.
+            if (self._review is not None and len(probabilities) >= 3 and result.confidence is not None
+                    and result.confidence >= 0.68 and result.weakest_word is not None
+                    and result.weakest_word < 0.60):
+                # The primary admission slot remains held throughout the review.
+                # The review model has its own two workers and needs no extra lock.
+                return result.with_review(self._review._recognize(pcm, partial=False))
+            return result
+        except SpeechError:
+            raise
         except Exception as exc:
             raise SpeechError("The local recognizer could not transcribe the utterance") from exc
         finally:
@@ -215,7 +241,9 @@ def speech_providers(settings: Settings, client: AsyncClient) -> tuple[Transcrib
     elif settings.voice_stt_provider == "vosk":
         stt = VoskTranscriber(settings.voice_vosk_model)
     elif settings.voice_stt_provider == "faster_whisper":
-        stt = FasterWhisperTranscriber(settings.voice_whisper_model, settings.voice_whisper_cpu_threads)
+        stt = FasterWhisperTranscriber(
+            settings.voice_whisper_model, settings.voice_whisper_cpu_threads, settings.voice_whisper_review_model
+        )
     elif settings.voice_stt_provider == "deepgram" and settings.deepgram_api_key:
         stt = DeepgramTranscriber(client, settings.deepgram_api_key.get_secret_value(), settings.deepgram_model,
                                   settings.deepgram_language)

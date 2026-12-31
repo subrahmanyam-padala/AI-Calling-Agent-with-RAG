@@ -43,6 +43,7 @@ type CallCallbacks = {
 }
 
 const ECHO_DRAIN_MS = 300
+const unavailable = 'Audio playback is unavailable. You can read the reply in the transcript.'
 
 export class BrowserCall {
   private connection?: WebSocket
@@ -52,9 +53,12 @@ export class BrowserCall {
   private player?: HTMLAudioElement
   private playbackUrl?: string
   private playbackId?: string
+  private lastPlaybackId?: string
   private echoTimer?: number
   private echoBlockedUntil = 0
   private playbackWatchdog?: number
+  private voiceLoadTimer?: number
+  private onVoicesChanged?: () => void
   private captureEpoch = 0
   private captureEnabled = false
   private captureSettings?: MediaTrackSettings
@@ -227,6 +231,7 @@ export class BrowserCall {
         if (!this.paused && !this.ending) this.ui.preview(event.text, event.request_id)
         break
       case 'transcript':
+        this.ui.error('')
         this.ui.preview('', event.request_id)
         this.ui.line({ id: `${event.request_id}:user`, role: 'user', content: event.text })
         this.ui.playback(null)
@@ -264,6 +269,9 @@ export class BrowserCall {
   }
 
   private play(event: Extract<ServerEvent, {type: 'speech'}>) {
+    // Ignore duplicate delivery, including during the echo drain after interruption.
+    if (event.request_id === this.lastPlaybackId) return
+    this.lastPlaybackId = event.request_id
     this.stopPlayback()
     this.playbackId = event.request_id
     this.enableMic(false)
@@ -272,7 +280,6 @@ export class BrowserCall {
     const started = () => {
       if (this.playbackId === event.request_id) this.ui.playback(performance.now() - startedAt)
     }
-    const unavailable = 'Audio playback is unavailable. You can read the reply in the transcript.'
     const done = (error?: string) => this.finishPlayback(event.request_id, error)
     this.playbackWatchdog = window.setTimeout(() => done(unavailable), 90_000)
     if (event.audio && event.mime_type) {
@@ -286,7 +293,27 @@ export class BrowserCall {
       void player.play().catch(() => done(unavailable))
       return
     }
-    const available = window.speechSynthesis?.getVoices().filter(voice => voice.localService) ?? []
+    const synthesis = window.speechSynthesis
+    if (!synthesis) {
+      done(unavailable)
+      return
+    }
+    const speak = (waitForVoices: boolean) => {
+      if (this.playbackId !== event.request_id) return
+      const available = synthesis.getVoices().filter(voice => voice.localService)
+      if (!available.length && waitForVoices) {
+        this.onVoicesChanged = () => speak(false)
+        synthesis.addEventListener('voiceschanged', this.onVoicesChanged, { once: true })
+        this.voiceLoadTimer = window.setTimeout(() => speak(false), 1000)
+        return
+      }
+      this.clearVoiceWait()
+      this.speakLocal(event.text, available, started, done)
+    }
+    speak(true)
+  }
+
+  private speakLocal(text: string, available: SpeechSynthesisVoice[], started: () => void, done: (error?: string) => void) {
     const language = this.config.tts_language?.toLowerCase()
     const voice = language
       ? available.find(item => item.lang.toLowerCase() === language)
@@ -297,16 +324,27 @@ export class BrowserCall {
         : unavailable)
       return
     }
-    const phrase = new SpeechSynthesisUtterance(event.text)
+    const phrase = new SpeechSynthesisUtterance(text)
     phrase.voice = voice
     phrase.lang = voice.lang
     phrase.onstart = started
     phrase.onend = () => done()
     phrase.onerror = () => done(unavailable)
-    window.speechSynthesis.speak(phrase)
+    try {
+      window.speechSynthesis.speak(phrase)
+    } catch {
+      done(unavailable)
+    }
+  }
+
+  private clearVoiceWait() {
+    window.clearTimeout(this.voiceLoadTimer)
+    if (this.onVoicesChanged) window.speechSynthesis.removeEventListener('voiceschanged', this.onVoicesChanged)
+    this.onVoicesChanged = undefined
   }
 
   private stopPlayback() {
+    this.clearVoiceWait()
     window.clearTimeout(this.echoTimer)
     window.clearTimeout(this.playbackWatchdog)
     if (this.playbackId) this.echoBlockedUntil = performance.now() + ECHO_DRAIN_MS

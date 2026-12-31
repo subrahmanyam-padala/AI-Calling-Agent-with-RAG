@@ -19,7 +19,9 @@ from backend.app.core.logging import logger
 from backend.app.db.models import VoiceTiming
 from backend.app.voice.audio import FRAME_MS, SAMPLE_RATE, TurnDetector
 from backend.app.voice.protocol import CONSENT_VERSION, CONTROLS, Confirm, PlaybackDone, Start
-from backend.app.voice.providers import PreviewTranscriber, Speech, SpeechError, Synthesizer, Transcriber
+from backend.app.voice.providers import (
+    FasterWhisperTranscriber, PreviewTranscriber, RecognizerBusy, Speech, SpeechError, Synthesizer, Transcriber,
+)
 from backend.app.voice.recognition import Recognition, diagnostic_text, rejection_reason
 from backend.app.voice.storage import CallSnapshot, ConnectedCall, call_snapshot, connect_call
 
@@ -274,8 +276,14 @@ class VoiceSocket:
             try:
                 if self.runtime.transcriber is None:
                     raise SpeechError("Speech recognition is disabled")
-                result = await asyncio.wait_for(self.runtime.transcriber.transcribe(job.pcm), timeout=SPEECH_TIMEOUT)
+                transcriber = self.runtime.transcriber
+                passes = transcriber.decode_passes if isinstance(transcriber, FasterWhisperTranscriber) else 1
+                result = await asyncio.wait_for(transcriber.transcribe(job.pcm), timeout=SPEECH_TIMEOUT * passes)
                 message = " ".join(result.text.split())
+            except RecognizerBusy:
+                self._log_recognition(job, _elapsed(started), "recognizer_busy")
+                await self._failed_stage("voice_busy", "The speech recognizer is busy. Please try again shortly.", job.epoch)
+                return
             except (SpeechError, TimeoutError, AttributeError, TypeError):
                 self._log_recognition(job, _elapsed(started), "provider_error")
                 await self._failed_stage("transcription_failed", "Speech recognition could not process that audio. Please try again.", job.epoch)
@@ -288,7 +296,9 @@ class VoiceSocket:
             if reason:
                 self._log_recognition(job, transcription_ms, reason, result, word_count)
                 code = "no_speech" if reason == "no_speech" else "transcript_uncertain"
-                await self._failed_stage(code, "I couldn't make out your full question. Please repeat it.", job.epoch)
+                prompt = ("Please finish your question and say it again." if reason == "incomplete"
+                          else "I couldn't make out your full question. Please repeat it.")
+                await self._failed_stage(code, prompt, job.epoch)
                 return
             try:
                 request = TurnRequest(request_id=request_id, message=message)

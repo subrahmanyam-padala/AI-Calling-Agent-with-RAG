@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from functools import lru_cache
 from math import fsum, sqrt
 from pathlib import Path
 from threading import Lock
@@ -10,6 +11,11 @@ from backend.app.core.errors import ApiError
 
 BGE_MODEL = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIMENSIONS = 384
+
+
+@lru_cache(maxsize=1)
+def _load_model(cache: Path) -> TextEmbedding:
+    return TextEmbedding(model_name=BGE_MODEL, cache_dir=str(cache), threads=2)
 
 
 def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
@@ -25,16 +31,21 @@ class Embeddings(Protocol):
 
 
 class BgeEmbeddings:
+    _lock = Lock()
+
     def __init__(self, cache: Path) -> None:
         self._cache = cache
-        self._lock = Lock()
         self._model: TextEmbedding | None = None
 
     def _load(self) -> TextEmbedding:
         with self._lock:
             if self._model is None:
-                self._model = TextEmbedding(model_name=BGE_MODEL, cache_dir=str(self._cache), threads=2)
+                self._model = _load_model(self._cache)
             return self._model
+
+    def prepare(self) -> None:
+        # Exercise the actual inference path before accepting requests on a populated index.
+        self.query("knowledge index")
 
     def query(self, text: str) -> list[float]:
         try:

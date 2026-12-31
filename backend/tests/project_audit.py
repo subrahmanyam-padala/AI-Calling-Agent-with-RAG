@@ -7,6 +7,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from time import perf_counter
 from uuid import uuid4
 
@@ -245,6 +246,40 @@ class Audit:
                 return passed, f"{final['text']} → {turn['intent']}, STT {times['transcription_ms']} ms, agent {times['agent_ms']} ms"
 
         self.record("Stream the Ravi rent question using real PCM and local recognition", "Exact transcript and matching live pricing", speech)
+
+        def simultaneous():
+            ready = Barrier(2, timeout=10)
+            clips = {name: (reference, pcm) for name, reference, pcm in read_corpus()}
+
+            def call(name):
+                reference, pcm = clips[name]
+                with socket() as ws:
+                    ws.send(json.dumps(opening()))
+                    session = receive(ws, "session")
+                    ready.wait()
+                    started = perf_counter()
+                    padded = bytes(10 * FRAME_BYTES) + pcm + bytes(80 * FRAME_BYTES)
+                    for index in range(0, len(padded) - FRAME_BYTES + 1, FRAME_BYTES):
+                        ws.send(padded[index:index + FRAME_BYTES])
+                    final = receive(ws, "transcript", "error")
+                    if final["type"] == "error":
+                        return False, final["code"], session["conversation_id"]
+                    turn = receive(ws, "turn")["turn"]
+                    ms = round((perf_counter() - started) * 1000)
+                    ws.send(json.dumps({"type": "end"}))
+                    receive(ws, "ended")
+                    valid = (words(final["text"]) == words(reference) and turn["number"] == 1
+                             and turn["conversation_id"] == session["conversation_id"])
+                    return valid, f"{turn['intent']} in {ms} ms", session["conversation_id"]
+
+            with ThreadPoolExecutor(2) as pool:
+                rent, viewing = pool.map(call, ["Ravi-1", "Heera-3"])
+            passed = (rent[0] and viewing[0] and rent[2] != viewing[2]
+                      and rent[1].startswith("get_pricing ") and viewing[1].startswith("schedule_viewing "))
+            return passed, f"Rent {rent[1]}, viewing {viewing[1]}"
+
+        self.record("Simultaneous Ravi rent and Heera viewing questions on separate WebSockets",
+                    "Two isolated, correctly routed first turns", simultaneous)
 
 
 def main():

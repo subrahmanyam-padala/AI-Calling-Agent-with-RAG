@@ -41,7 +41,7 @@ flowchart LR
 
 FastAPI runs the business services, knowledge engine, and text agent in one backend process. Live inventory and appointment results come from PostgreSQL. The knowledge engine provides cited evidence for policies and FAQs. The agent routes each request to the appropriate source and checks customer confirmation before it creates an appointment.
 
-The browser streams microphone frames to a voice session. The session detects utterance boundaries, transcribes completed utterances, and forwards the text to the agent. Replies are spoken in the browser or played from a server-generated clip. A new speech onset interrupts playback.
+The browser streams microphone frames to a voice session. The session detects utterance boundaries, transcribes completed utterances, and forwards the text to the agent. Replies are spoken in the browser or played from a server-generated clip. Select **Interrupt reply** to stop playback. The browser mutes the microphone during speech and waits 300 ms before resuming capture.
 
 ## Layout
 
@@ -112,7 +112,7 @@ docker compose exec -T api python -m backend.app.db.seed
 docker compose exec -T api python -m backend.app.knowledge.seed
 ```
 
-Open `http://127.0.0.1:8080` for calling and `http://127.0.0.1:8080/admin` for management. Sign in with the password from your local `.env`. Docker builds with local Faster-Whisper and Vosk models and uses Faster-Whisper by default. The first knowledge seed downloads the public BGE embedding model into the persistent model cache. The other containers wait for Alembic to finish and for the API to become healthy. Stop the local stack with `docker compose stop`. [Speech accuracy results and manual checks](docs/voice-accuracy.md)
+Open `http://127.0.0.1:8080` for calling and `http://127.0.0.1:8080/admin` for management. Sign in with the password from your local `.env`. Docker builds with local Faster-Whisper and Vosk models and uses Faster-Whisper by default. The first knowledge seed downloads the public BGE embedding model into the persistent model cache. An empty index returns immediately. On restart with indexed documents, the API warms the model before readiness. Check `/health/live` and `/health/ready` on the web port for JSON status. Stop the local stack with `docker compose stop`. [Speech accuracy results and manual checks](docs/voice-accuracy.md)
 
 ### Native development and tests
 
@@ -128,8 +128,14 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m backend.app.db.seed
 .\.venv\Scripts\python.exe -m backend.app.knowledge.seed
 .\.venv\Scripts\python.exe -m pytest -q
+$env:VOICE_STT_PROVIDER = 'faster_whisper'
+$env:VOICE_WHISPER_MODEL = (Resolve-Path '.model-cache/faster-whisper-base.en').Path
+$env:VOICE_WHISPER_REVIEW_MODEL = (Resolve-Path '.model-cache/faster-whisper-small.en').Path
+$env:VOICE_TTS_LANGUAGE = 'en-IN'
 .\.venv\Scripts\python.exe -m uvicorn backend.app.main:create_app --factory --host 127.0.0.1 --port 8000 --ws-max-size 8192 --no-access-log
 ```
+
+For native voice, install `backend/requirements-voice-whisper.txt` in the virtual environment and place the Faster-Whisper model files at the paths above before running the API. The review model is optional in native mode. The native default disables speech recognition. In another PowerShell window, check `(Invoke-RestMethod http://127.0.0.1:8000/api/v1/voice/config).enabled` before opening the console. The browser needs an installed local voice for the configured language.
 
 If you already set up Module 1, reuse your `.env` and database volume. Rerun `docker compose up -d --wait db` to use the pgvector image, install the updated dependencies, apply the migration, and run the knowledge seed. Run `createdb` once per volume. Both seeds can be rerun. The first knowledge seed or query downloads the public BGE embedding model. The local answer path and tests can then run from the model cache without a paid API.
 
@@ -167,6 +173,7 @@ For a native PostgreSQL install, make pgvector available on the server and use s
 | `VOICE_ALLOWED_ORIGINS` | Comma-separated WebSocket origins. Defaults to the localhost and 127.0.0.1 Vite origins on port 5173. |
 | `VOICE_VOSK_MODEL` | Path to a custom Vosk model. Docker ships the Indian English model under `/opt/vosk`. Native Vosk defaults to `.model-cache/vosk-model-small-en-us-0.15`. |
 | `VOICE_WHISPER_MODEL` | Local Faster-Whisper model directory. Docker bundles `base.en` under `/opt/whisper`. Native Faster-Whisper defaults to `.model-cache/faster-whisper-base.en`. |
+| `VOICE_WHISPER_REVIEW_MODEL` | Optional native path for a second local decode when an otherwise clear utterance has an uncertain word. Docker includes `small.en` for this check. It increases startup memory and adds latency on reviewed turns. |
 | `VOICE_WHISPER_CPU_THREADS` | Number of threads for CPU inference. Defaults to 4. |
 | `VOICE_MIN_CONFIDENCE` | Minimum aggregate provider confidence for a final transcript. Defaults to 0.68. |
 | `VOICE_LOG_TRANSCRIPT_TEXT` | Defaults to `false`. Enable text diagnostics only for synthetic or consented debug calls. Standard diagnostics log recognition metadata and confidence. |

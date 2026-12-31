@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     voice_allowed_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
     voice_vosk_model: Path = Path(".model-cache/vosk-model-small-en-us-0.15")
     voice_whisper_model: Path = Path(".model-cache/faster-whisper-base.en")
+    voice_whisper_review_model: Path | None = None
     voice_whisper_cpu_threads: int = Field(default=4, ge=1, le=16)
     voice_min_confidence: float = Field(default=0.68, ge=0, le=1)
     voice_log_transcript_text: bool = False

@@ -53,6 +53,10 @@ class EvidenceSelection(BaseModel):
     ids: list[StrictInt] = Field(max_length=3)
 
 
+def contains_instructions(text: str) -> bool:
+    return bool(_INSTRUCTION.search(text))
+
+
 def canonical_query(text: str) -> str:
     for pattern, replacement in _ALIAS_PATTERNS:
         text = pattern.sub(replacement, text)
@@ -99,7 +103,7 @@ def rank_evidence(
     candidates: list[tuple[Evidence, float]] = []
     seen: set[str] = set()
     for hit in matches:
-        if hit.similarity < minimum - 0.06 or _INSTRUCTION.search(hit.content):
+        if hit.similarity < minimum - 0.06 or contains_instructions(hit.content):
             continue
         if len(terms & search_terms(hit.content)) < minimum_shared:
             continue
